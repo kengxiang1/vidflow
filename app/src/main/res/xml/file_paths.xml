@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="public_downloads_vidflow" path="Download/VidFlow/" />
+    <external-path name="public_downloads" path="Download/" />
+    <external-files-path name="external_downloads" path="Download/" />
+</paths>
