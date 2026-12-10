@@ -476,7 +476,7 @@ class MpvPlayerController(
         pollingJob?.cancel()
         pollingJob = controllerScope.launch {
             while (isActive) {
-                delay(200L)
+                delay(if (_isPlaying.value) 250L else 500L)
                 if (!isInitialized) continue
 
                 if (usingNativeMediaPlayerFallback) {
@@ -489,18 +489,22 @@ class MpvPlayerController(
                             if (posMs >= 0) {
                                 _positionSec.value = posMs / 1000.0
                             }
-                            val durMs = mp.duration
-                            if (durMs > 0) {
-                                _durationSec.value = durMs / 1000.0
-                            } else if (fallbackKnownDurationSec > 0.0 && _durationSec.value <= 0.0) {
-                                _durationSec.value = fallbackKnownDurationSec
+                            if (_durationSec.value <= 0.0) {
+                                val durMs = mp.duration
+                                if (durMs > 0) {
+                                    _durationSec.value = durMs / 1000.0
+                                } else if (fallbackKnownDurationSec > 0.0) {
+                                    _durationSec.value = fallbackKnownDurationSec
+                                }
                             }
-                            val w = mp.videoWidth
-                            val h = mp.videoHeight
-                            if (w > 0 && h > 0 && (w != videoWidth || h != videoHeight)) {
-                                videoWidth = w
-                                videoHeight = h
-                                updateResolution()
+                            if (videoWidth <= 0 || videoHeight <= 0) {
+                                val w = mp.videoWidth
+                                val h = mp.videoHeight
+                                if (w > 0 && h > 0) {
+                                    videoWidth = w
+                                    videoHeight = h
+                                    updateResolution()
+                                }
                             }
                         }
                     }
@@ -882,14 +886,15 @@ class MpvPlayerController(
         }
     }
 
-    fun seekTo(positionSec: Double) {
+    fun seekTo(positionSec: Double, exact: Boolean = false) {
         if (!isInitialized) return
         val maxDur = _durationSec.value.coerceAtLeast(fallbackKnownDurationSec)
         val clamped = if (maxDur > 0.0) positionSec.coerceIn(0.0, maxDur) else positionSec.coerceAtLeast(0.0)
         if (usingNativeMediaPlayerFallback) {
             runCatching {
                 if (isNativePlayerPrepared) {
-                    nativeMediaPlayer?.seekTo((clamped * 1000).toLong(), MediaPlayer.SEEK_CLOSEST)
+                    val seekMode = if (exact) MediaPlayer.SEEK_CLOSEST else MediaPlayer.SEEK_CLOSEST_SYNC
+                    nativeMediaPlayer?.seekTo((clamped * 1000).toLong(), seekMode)
                 } else {
                     pendingSeekAfterLoad = clamped
                 }
@@ -904,7 +909,7 @@ class MpvPlayerController(
     fun seekRelative(offsetSec: Double) {
         if (!isInitialized) return
         if (usingNativeMediaPlayerFallback) {
-            seekTo(_positionSec.value + offsetSec)
+            seekTo(_positionSec.value + offsetSec, exact = false)
             return
         }
         bridge.command("seek", offsetSec.toString(), "relative")

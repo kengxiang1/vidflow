@@ -6,10 +6,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
-import android.media.ThumbnailUtils
 import android.os.Build
-import android.provider.MediaStore
-import android.util.Size
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
@@ -202,6 +199,7 @@ fun DownloadsScreen(
         onUpdateThumbnail = { download, timeMs, capturedBitmap, onDone ->
             viewModel.updateVideoThumbnailFromFrame(download, timeMs, capturedBitmap, onDone)
         },
+        onEnsureFallbackThumbnail = viewModel::ensureFallbackThumbnail,
         initialListScrollIndex = viewModel.savedListScrollIndex,
         initialListScrollOffset = viewModel.savedListScrollOffset,
         initialGridScrollIndex = viewModel.savedGridScrollIndex,
@@ -264,6 +262,7 @@ fun DownloadsScreenContent(
     modifier: Modifier = Modifier,
     onViewModeSelected: (DownloadViewMode) -> Unit = {},
     onUpdateThumbnail: (DownloadEntity, Long, Bitmap?, () -> Unit) -> Unit = { _, _, _, _ -> },
+    onEnsureFallbackThumbnail: (DownloadEntity) -> Unit = {},
     initialListScrollIndex: Int = 0,
     initialListScrollOffset: Int = 0,
     initialGridScrollIndex: Int = 0,
@@ -334,7 +333,6 @@ fun DownloadsScreenContent(
     var isSpotifySearchRevealed by remember { mutableStateOf(false) }
     var isUserDraggingSearch by remember { mutableStateOf(false) }
     var searchRevealHeightPx by remember { mutableFloatStateOf(0f) }
-    var lastNestedScrollTime by remember { mutableLongStateOf(0L) }
 
     val density = LocalDensity.current
     val maxSearchHeight = 52.dp
@@ -394,7 +392,6 @@ fun DownloadsScreenContent(
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (available.y < 0f && searchRevealHeightPx > 0f && currentSearchQuery.isEmpty()) {
                     isUserDraggingSearch = true
-                    lastNestedScrollTime = System.currentTimeMillis()
                     val delta = (available.y * 0.85f).coerceAtLeast(-searchRevealHeightPx)
                     searchRevealHeightPx = (searchRevealHeightPx + delta).coerceIn(0f, maxSearchHeightPx)
                     if (searchRevealHeightPx <= 1f) {
@@ -409,7 +406,6 @@ fun DownloadsScreenContent(
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                 if (available.y > 0f && checkIsAtTop()) {
                     isUserDraggingSearch = true
-                    lastNestedScrollTime = System.currentTimeMillis()
                     val dampedDelta = available.y * 0.55f // responsive 1:1 pull-down resistance
                     searchRevealHeightPx = (searchRevealHeightPx + dampedDelta).coerceIn(0f, maxSearchHeightPx)
                     if (searchRevealHeightPx >= maxSearchHeightPx * 0.65f) {
@@ -460,14 +456,13 @@ fun DownloadsScreenContent(
                 .nestedScroll(searchPullNestedScrollConnection)
                 .pointerInput(Unit) {
                     awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
                         while (true) {
-                            val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                            val event = awaitPointerEvent(pass = PointerEventPass.Final)
                             val change = event.changes.firstOrNull { it.id == down.id } ?: break
                             if (!change.pressed) {
-                                // Finger released: snap open or closed
-                                isUserDraggingSearch = false
-                                if (System.currentTimeMillis() - lastNestedScrollTime >= 100L) {
+                                if (isUserDraggingSearch) {
+                                    isUserDraggingSearch = false
                                     if (searchRevealHeightPx >= maxSearchHeightPx * 0.5f || isSpotifySearchRevealed || currentSearchQuery.isNotEmpty()) {
                                         isSpotifySearchRevealed = true
                                         searchRevealHeightPx = maxSearchHeightPx
@@ -477,26 +472,6 @@ fun DownloadsScreenContent(
                                     }
                                 }
                                 break
-                            }
-                            val dy = change.position.y - change.previousPosition.y
-                            val dx = change.position.x - change.previousPosition.x
-                            if (kotlin.math.abs(dy) > kotlin.math.abs(dx) && System.currentTimeMillis() - lastNestedScrollTime >= 100L) {
-                                if (checkIsAtTop() && dy > 0f) {
-                                    isUserDraggingSearch = true
-                                    val dampedDelta = dy * 0.55f
-                                    searchRevealHeightPx = (searchRevealHeightPx + dampedDelta).coerceIn(0f, maxSearchHeightPx)
-                                    if (searchRevealHeightPx >= maxSearchHeightPx * 0.65f) {
-                                        isSpotifySearchRevealed = true
-                                    }
-                                } else if (dy < 0f && searchRevealHeightPx > 0f && currentSearchQuery.isEmpty()) {
-                                    isUserDraggingSearch = true
-                                    val delta = (dy * 0.85f).coerceAtLeast(-searchRevealHeightPx)
-                                    searchRevealHeightPx = (searchRevealHeightPx + delta).coerceIn(0f, maxSearchHeightPx)
-                                    if (searchRevealHeightPx <= 1f) {
-                                        isSpotifySearchRevealed = false
-                                        searchRevealHeightPx = 0f
-                                    }
-                                }
                             }
                         }
                     }
@@ -706,6 +681,7 @@ fun DownloadsScreenContent(
                                         onPause = { onPause(item.id) },
                                         onResume = { onResume(item.id) },
                                         onOpenMoreMenu = { itemForThreeDotMenu = item },
+                                        onEnsureFallbackThumbnail = { onEnsureFallbackThumbnail(item) },
                                         onPlayVideo = handlePlayVideo
                                     )
                                 }
@@ -752,6 +728,7 @@ fun DownloadsScreenContent(
                                         onPause = { onPause(item.id) },
                                         onResume = { onResume(item.id) },
                                         onOpenMoreMenu = { itemForThreeDotMenu = item },
+                                        onEnsureFallbackThumbnail = { onEnsureFallbackThumbnail(item) },
                                         onPlayVideo = handlePlayVideo
                                     )
                                 }
@@ -796,6 +773,7 @@ fun DownloadsScreenContent(
                                         onPause = { onPause(item.id) },
                                         onResume = { onResume(item.id) },
                                         onOpenMoreMenu = { itemForThreeDotMenu = item },
+                                        onEnsureFallbackThumbnail = { onEnsureFallbackThumbnail(item) },
                                         onPlayVideo = handlePlayVideo
                                     )
                                 }
@@ -1424,7 +1402,8 @@ private fun EmptyDownloadsView(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 32.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 32.dp, vertical = 48.dp)
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1485,40 +1464,6 @@ private fun EmptyDownloadsView(
     }
 }
 
-private suspend fun extractLocalFallbackBitmap(filePath: String): Bitmap? = withContext(Dispatchers.IO) {
-    val videoFile = File(filePath)
-    if (!videoFile.exists() || videoFile.length() <= 0L) return@withContext null
-
-    runCatching {
-        val retriever = MediaMetadataRetriever()
-        try {
-            retriever.setDataSource(videoFile.absolutePath)
-            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            val targetTimeUs = if (durMs > 10_000L) {
-                (durMs * 0.15).toLong() * 1000L
-            } else {
-                1_000_000L
-            }
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-                retriever.getScaledFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
-                    ?: retriever.getScaledFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST, 480, 270)
-            } else null)
-                ?: retriever.getFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.frameAtTime
-        } finally {
-            runCatching { retriever.release() }
-        }
-    }.getOrNull() ?: runCatching {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ThumbnailUtils.createVideoThumbnail(videoFile, Size(480, 270), null)
-        } else {
-            @Suppress("DEPRECATION")
-            ThumbnailUtils.createVideoThumbnail(videoFile.absolutePath, MediaStore.Images.Thumbnails.MINI_KIND)
-        }
-    }.getOrNull()
-}
-
 /**
  * Large View (YouTube-style full-width card with 16:9 thumbnail)
  */
@@ -1533,6 +1478,7 @@ private fun DownloadItemCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onOpenMoreMenu: () -> Unit,
+    onEnsureFallbackThumbnail: () -> Unit,
     onPlayVideo: ((DownloadEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -1555,11 +1501,10 @@ private fun DownloadItemCard(
 
     val needsFallbackThumb = download.status == DownloadStatus.COMPLETED &&
         (download.thumbnailPath.isNullOrBlank() || thumbLoadError)
-    var fallbackBitmap by remember(download.id, download.filePath) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(download.id, download.filePath, needsFallbackThumb) {
-        if (needsFallbackThumb && download.filePath.isNotBlank()) {
-            fallbackBitmap = extractLocalFallbackBitmap(download.filePath)
+    LaunchedEffect(download.id, needsFallbackThumb) {
+        if (needsFallbackThumb) {
+            onEnsureFallbackThumbnail()
         }
     }
 
@@ -1631,7 +1576,7 @@ private fun DownloadItemCard(
                     .background(MaterialTheme.colorScheme.surfaceContainer),
                 contentAlignment = Alignment.Center
             ) {
-                if (!isThumbnailLoaded && !download.thumbnailPath.isNullOrBlank() && fallbackBitmap == null) {
+                if (!isThumbnailLoaded && !download.thumbnailPath.isNullOrBlank()) {
                     Box(modifier = Modifier.fillMaxSize().background(shimmerBrush))
                 }
 
@@ -1642,13 +1587,6 @@ private fun DownloadItemCard(
                         contentScale = ContentScale.Crop,
                         onSuccess = { isThumbnailLoaded = true },
                         onError = { thumbLoadError = true },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else if (fallbackBitmap != null) {
-                    Image(
-                        bitmap = fallbackBitmap!!.asImageBitmap(),
-                        contentDescription = displayTitle,
-                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -1858,6 +1796,7 @@ private fun DownloadGridItemCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onOpenMoreMenu: () -> Unit,
+    onEnsureFallbackThumbnail: () -> Unit,
     onPlayVideo: ((DownloadEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -1880,11 +1819,10 @@ private fun DownloadGridItemCard(
 
     val needsFallbackThumb = download.status == DownloadStatus.COMPLETED &&
         (download.thumbnailPath.isNullOrBlank() || thumbLoadError)
-    var fallbackBitmap by remember(download.id, download.filePath) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(download.id, download.filePath, needsFallbackThumb) {
-        if (needsFallbackThumb && download.filePath.isNotBlank()) {
-            fallbackBitmap = extractLocalFallbackBitmap(download.filePath)
+    LaunchedEffect(download.id, needsFallbackThumb) {
+        if (needsFallbackThumb) {
+            onEnsureFallbackThumbnail()
         }
     }
 
@@ -1957,7 +1895,7 @@ private fun DownloadGridItemCard(
                     .background(MaterialTheme.colorScheme.surfaceContainer),
                 contentAlignment = Alignment.Center
             ) {
-                if (!isThumbnailLoaded && !download.thumbnailPath.isNullOrBlank() && fallbackBitmap == null) {
+                if (!isThumbnailLoaded && !download.thumbnailPath.isNullOrBlank()) {
                     Box(modifier = Modifier.fillMaxSize().background(shimmerBrush))
                 }
 
@@ -1968,13 +1906,6 @@ private fun DownloadGridItemCard(
                         contentScale = ContentScale.Crop,
                         onSuccess = { isThumbnailLoaded = true },
                         onError = { thumbLoadError = true },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else if (fallbackBitmap != null) {
-                    Image(
-                        bitmap = fallbackBitmap!!.asImageBitmap(),
-                        contentDescription = displayTitle,
-                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -2150,6 +2081,7 @@ private fun DownloadListItemCard(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onOpenMoreMenu: () -> Unit,
+    onEnsureFallbackThumbnail: () -> Unit,
     onPlayVideo: ((DownloadEntity) -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -2172,11 +2104,10 @@ private fun DownloadListItemCard(
 
     val needsFallbackThumb = download.status == DownloadStatus.COMPLETED &&
         (download.thumbnailPath.isNullOrBlank() || thumbLoadError)
-    var fallbackBitmap by remember(download.id, download.filePath) { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(download.id, download.filePath, needsFallbackThumb) {
-        if (needsFallbackThumb && download.filePath.isNotBlank()) {
-            fallbackBitmap = extractLocalFallbackBitmap(download.filePath)
+    LaunchedEffect(download.id, needsFallbackThumb) {
+        if (needsFallbackThumb) {
+            onEnsureFallbackThumbnail()
         }
     }
 
@@ -2254,7 +2185,7 @@ private fun DownloadListItemCard(
                     .background(MaterialTheme.colorScheme.surfaceContainer),
                 contentAlignment = Alignment.Center
             ) {
-                if (!isThumbnailLoaded && !download.thumbnailPath.isNullOrBlank() && fallbackBitmap == null) {
+                if (!isThumbnailLoaded && !download.thumbnailPath.isNullOrBlank()) {
                     Box(modifier = Modifier.fillMaxSize().background(shimmerBrush))
                 }
 
@@ -2265,13 +2196,6 @@ private fun DownloadListItemCard(
                         contentScale = ContentScale.Crop,
                         onSuccess = { isThumbnailLoaded = true },
                         onError = { thumbLoadError = true },
-                        modifier = Modifier.fillMaxSize()
-                    )
-                } else if (fallbackBitmap != null) {
-                    Image(
-                        bitmap = fallbackBitmap!!.asImageBitmap(),
-                        contentDescription = displayTitle,
-                        contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {

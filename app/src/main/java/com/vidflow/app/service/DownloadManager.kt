@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -49,7 +50,17 @@ class DownloadManager @Inject constructor(
 
     private val managerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val downloadOpSeq = ConcurrentHashMap<Long, AtomicLong>()
     private val mutex = Mutex()
+
+    @Volatile
+    private var lastKnownWifiState: Boolean? = null
+
+    private fun bumpOpSeq(downloadId: Long): Long =
+        downloadOpSeq.computeIfAbsent(downloadId) { AtomicLong(0L) }.incrementAndGet()
+
+    private fun isLatestOpSeq(downloadId: Long, expectedSeq: Long): Boolean =
+        (downloadOpSeq[downloadId]?.get() ?: 0L) == expectedSeq
 
     private val _downloadSpeeds = MutableStateFlow<Map<Long, Long>>(emptyMap())
     val downloadSpeeds: StateFlow<Map<Long, Long>> = _downloadSpeeds.asStateFlow()
@@ -73,6 +84,7 @@ class DownloadManager @Inject constructor(
                 managerScope.launch {
                     val caps = cm.getNetworkCapabilities(network)
                     val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true || isOnWifi()
+                    lastKnownWifiState = isWifi
                     if (isWifi) {
                         val all = repository.allDownloads.first()
                         processQueue(all)
@@ -82,8 +94,10 @@ class DownloadManager @Inject constructor(
 
             override fun onLost(network: Network) {
                 managerScope.launch {
+                    val isWifi = isOnWifi()
+                    lastKnownWifiState = isWifi
                     val preferences = preferencesRepository.userPreferencesFlow.first()
-                    if (preferences.wifiOnlyDownloads) {
+                    if (preferences.wifiOnlyDownloads && !isWifi) {
                         cancelActiveJobsAndRequeue()
                     }
                 }
@@ -92,6 +106,8 @@ class DownloadManager @Inject constructor(
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 managerScope.launch {
                     val isWifi = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                    if (lastKnownWifiState == isWifi) return@launch
+                    lastKnownWifiState = isWifi
                     val preferences = preferencesRepository.userPreferencesFlow.first()
                     if (isWifi) {
                         val all = repository.allDownloads.first()
@@ -129,19 +145,23 @@ class DownloadManager @Inject constructor(
      * Enqueues or starts a download for the given download ID.
      */
     fun startDownload(downloadId: Long) {
+        val seq = bumpOpSeq(downloadId)
         managerScope.launch {
             mutex.withLock {
+                if (!isLatestOpSeq(downloadId, seq)) return@withLock
                 if (activeJobs.containsKey(downloadId)) return@withLock
                 val download = repository.getDownloadById(downloadId).first() ?: return@withLock
+                if (download.status == DownloadStatus.COMPLETED) return@withLock
 
                 val preferences = preferencesRepository.userPreferencesFlow.first()
-                if (preferences.wifiOnlyDownloads && !isOnWifi()) {
-                    // If Wi-Fi only is enforced and not on Wi-Fi, keep as PENDING
-                    return@withLock
-                }
+                if (!isLatestOpSeq(downloadId, seq)) return@withLock
 
-                if (activeJobs.size >= preferences.concurrentDownloads) {
-                    // Concurrency limit reached; queue as PENDING
+                if ((preferences.wifiOnlyDownloads && !isOnWifi()) ||
+                    activeJobs.size >= preferences.concurrentDownloads
+                ) {
+                    if (download.status != DownloadStatus.PENDING) {
+                        repository.updateStatus(downloadId, DownloadStatus.PENDING)
+                    }
                     return@withLock
                 }
 
@@ -154,9 +174,14 @@ class DownloadManager @Inject constructor(
      * Pauses an active download.
      */
     fun pauseDownload(downloadId: Long) {
+        val seq = bumpOpSeq(downloadId)
         managerScope.launch {
             cancelActiveJob(downloadId)
-            repository.pauseDownload(downloadId)
+            mutex.withLock {
+                if (isLatestOpSeq(downloadId, seq)) {
+                    repository.pauseDownload(downloadId)
+                }
+            }
         }
     }
 
@@ -168,26 +193,36 @@ class DownloadManager @Inject constructor(
     }
 
     /**
+     * Deletes a download cleanly, cancelling any active job and removing partial/local files.
+     */
+    fun deleteDownload(downloadId: Long, deleteLocalFile: Boolean = true) {
+        val seq = bumpOpSeq(downloadId)
+        managerScope.launch {
+            cancelActiveJob(downloadId)
+            mutex.withLock {
+                if (!isLatestOpSeq(downloadId, seq)) return@withLock
+                val download = repository.getDownloadById(downloadId).first()
+                if (download != null) {
+                    val partFile = File(download.filePath + ".part")
+                    if (partFile.exists()) {
+                        partFile.delete()
+                    }
+                    val hlsCheckpointFile = File(download.filePath + ".part.hls")
+                    if (hlsCheckpointFile.exists()) {
+                        hlsCheckpointFile.delete()
+                    }
+                }
+                repository.deleteDownload(downloadId, deleteLocalFile = deleteLocalFile)
+            }
+            downloadOpSeq.remove(downloadId)
+        }
+    }
+
+    /**
      * Cancels an active or queued download and removes its files.
      */
     fun cancelDownload(downloadId: Long) {
-        managerScope.launch {
-            cancelActiveJob(downloadId)
-
-            val download = repository.getDownloadById(downloadId).first()
-            if (download != null) {
-                // Remove partial download file and HLS checkpoint file
-                val partFile = File(download.filePath + ".part")
-                if (partFile.exists()) {
-                    partFile.delete()
-                }
-                val hlsCheckpointFile = File(download.filePath + ".part.hls")
-                if (hlsCheckpointFile.exists()) {
-                    hlsCheckpointFile.delete()
-                }
-            }
-            repository.deleteDownload(downloadId, deleteLocalFile = true)
-        }
+        deleteDownload(downloadId, deleteLocalFile = true)
     }
 
     suspend fun cancelActiveJob(downloadId: Long) {

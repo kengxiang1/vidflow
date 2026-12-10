@@ -12,17 +12,19 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
+import com.vidflow.app.data.network.SecureDnsManager
 import com.vidflow.app.service.DownloadService
 import com.vidflow.app.ui.browser.AdBlockEngine
 import com.vidflow.app.ui.browser.ShieldStateHolder
 import dagger.hilt.android.HiltAndroidApp
+import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import javax.inject.Inject
 
 /**
  * Main application class for VidFlow.
  * Initializes Hilt dependency injection graph, high-performance Coil ImageLoader,
- * Service Worker ad blocking, and system notification channels.
+ * Service Worker ad blocking, 1.1.1.1 Secure DNS, and system notification channels.
  */
 @HiltAndroidApp
 class VidFlowApp : Application(), ImageLoaderFactory {
@@ -33,8 +35,15 @@ class VidFlowApp : Application(), ImageLoaderFactory {
     @Inject
     lateinit var shieldStateHolder: ShieldStateHolder
 
+    @Inject
+    lateinit var secureDnsManager: SecureDnsManager
+
+    @Inject
+    lateinit var okHttpClient: OkHttpClient
+
     override fun onCreate() {
         super.onCreate()
+        secureDnsManager.initialize()
         createNotificationChannels()
         installServiceWorkerAdBlocker()
     }
@@ -73,6 +82,7 @@ class VidFlowApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader {
         return ImageLoader.Builder(this)
+            .okHttpClient { okHttpClient }
             .memoryCache {
                 MemoryCache.Builder(this)
                     .maxSizePercent(0.25)

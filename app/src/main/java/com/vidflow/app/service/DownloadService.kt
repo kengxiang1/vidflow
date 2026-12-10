@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -57,6 +58,8 @@ class DownloadService : Service() {
     // Track previous statuses so we only post a completion notification when transitioning into COMPLETED
     private val previousStatuses = ConcurrentHashMap<Long, DownloadStatus>()
     private var hasSeededInitialStatuses = false
+    private var lastForegroundNotifyMs: Long = 0L
+    private var lastActiveDownloadIds: List<Long> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
@@ -102,32 +105,41 @@ class DownloadService : Service() {
                 val activeDownloads = allDownloads.filter { it.status == DownloadStatus.DOWNLOADING }
                 if (activeDownloads.isNotEmpty()) {
                     stopServiceJob?.cancel()
-                    updateForegroundNotification(activeDownloads, speeds)
-                } else if (activeCount == 0 && !downloadManager.hasWork()) {
-                    val hasPendingOrDownloading = allDownloads.any {
-                        it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING
+                    val activeIds = activeDownloads.map { it.id }
+                    val now = SystemClock.elapsedRealtime()
+                    if (activeIds != lastActiveDownloadIds || now - lastForegroundNotifyMs >= 600L) {
+                        lastActiveDownloadIds = activeIds
+                        lastForegroundNotifyMs = now
+                        updateForegroundNotification(activeDownloads, speeds)
                     }
-                    if (!hasPendingOrDownloading) {
-                        if (stopServiceJob?.isActive != true) {
-                            stopServiceJob = serviceScope.launch {
-                                delay(2000L)
-                                val stillNoWork = !downloadManager.hasWork() && downloadManager.activeCount.value == 0
-                                val currentAll = repository.allDownloads.first()
-                                val stillNothing = !currentAll.any { it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING }
-                                if (stillNoWork && stillNothing) {
-                                    withContext(Dispatchers.Main) {
-                                        if (!downloadManager.hasWork() && downloadManager.activeCount.value == 0) {
-                                            stopServiceSafely()
+                } else {
+                    lastActiveDownloadIds = emptyList()
+                    if (activeCount == 0 && !downloadManager.hasWork()) {
+                        val hasPendingOrDownloading = allDownloads.any {
+                            it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING
+                        }
+                        if (!hasPendingOrDownloading) {
+                            if (stopServiceJob?.isActive != true) {
+                                stopServiceJob = serviceScope.launch {
+                                    delay(2000L)
+                                    val stillNoWork = !downloadManager.hasWork() && downloadManager.activeCount.value == 0
+                                    val currentAll = repository.allDownloads.first()
+                                    val stillNothing = !currentAll.any { it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING }
+                                    if (stillNoWork && stillNothing) {
+                                        withContext(Dispatchers.Main) {
+                                            if (!downloadManager.hasWork() && downloadManager.activeCount.value == 0) {
+                                                stopServiceSafely()
+                                            }
                                         }
                                     }
                                 }
                             }
+                        } else {
+                            stopServiceJob?.cancel()
                         }
                     } else {
                         stopServiceJob?.cancel()
                     }
-                } else {
-                    stopServiceJob?.cancel()
                 }
             }
         }

@@ -76,6 +76,7 @@ data class UserPreferences(
     val wifiOnlyDownloads: Boolean = false,
     val adBlockingEnabled: Boolean = true,
     val popupBlockingEnabled: Boolean = true,
+    val secureDnsEnabled: Boolean = false,
     val isLegalNoticeAccepted: Boolean = false,
     val disabledShieldDomains: Set<String> = emptySet()
 )
@@ -94,17 +95,25 @@ open class UserPreferencesRepository @Inject constructor(
      * Provides an instant synchronous initial [UserPreferences] on app cold start so
      * [VidFlowNavHost] never flashes [LegalNoticeScreen] while waiting for DataStore I/O.
      */
-    fun getCachedInitialPreferences(): UserPreferences {
+    open fun getCachedInitialPreferences(): UserPreferences {
         val sp = fastStartupPrefs ?: return UserPreferences()
         val legalAccepted = sp.getBoolean("legal_accepted", false)
         val themeName = sp.getString("theme", ThemePreference.SYSTEM.name) ?: ThemePreference.SYSTEM.name
         val theme = runCatching { ThemePreference.valueOf(themeName) }.getOrDefault(ThemePreference.SYSTEM)
         val accentColorName = sp.getString("accent_color_v2", AccentColorPreference.MONOCHROME.name) ?: AccentColorPreference.MONOCHROME.name
         val accentColor = runCatching { AccentColorPreference.valueOf(accentColorName) }.getOrDefault(AccentColorPreference.MONOCHROME)
+        val decoderName = sp.getString("decoder", DecoderPreference.AUTO.name) ?: DecoderPreference.AUTO.name
+        val decoder = runCatching { DecoderPreference.valueOf(decoderName) }.getOrDefault(DecoderPreference.AUTO)
+        val holdSpeedName = sp.getString("hold_speed", HoldSpeedPreference.SPEED_2X.name) ?: HoldSpeedPreference.SPEED_2X.name
+        val holdSpeed = runCatching { HoldSpeedPreference.valueOf(holdSpeedName) }.getOrDefault(HoldSpeedPreference.SPEED_2X)
+        val skipDurationSec = sp.getInt("skip_duration", SkipDurationPreference.SKIP_10.seconds)
+        val skipDuration = SkipDurationPreference.entries.firstOrNull { it.seconds == skipDurationSec }
+            ?: SkipDurationPreference.SKIP_10
         val orientationName = sp.getString("player_orientation", PlayerOrientationPreference.AUTO_MEDIA.name) ?: PlayerOrientationPreference.AUTO_MEDIA.name
         val playerOrientation = runCatching { PlayerOrientationPreference.valueOf(orientationName) }.getOrDefault(PlayerOrientationPreference.AUTO_MEDIA)
         val adBlockingEnabled = sp.getBoolean("ad_blocking_enabled", true)
         val popupBlockingEnabled = sp.getBoolean("popup_blocking_enabled", true)
+        val secureDnsEnabled = sp.getBoolean("secure_dns_enabled", false)
         val disabledShieldDomains = sp.getStringSet("disabled_shield_domains", emptySet())
             ?.mapNotNull { normalizeShieldDomain(it).takeIf(String::isNotEmpty) }
             ?.toSet()
@@ -112,9 +121,13 @@ open class UserPreferencesRepository @Inject constructor(
         return UserPreferences(
             theme = theme,
             accentColor = accentColor,
+            decoder = decoder,
+            holdSpeed = holdSpeed,
+            skipDuration = skipDuration,
             playerOrientation = playerOrientation,
             adBlockingEnabled = adBlockingEnabled,
             popupBlockingEnabled = popupBlockingEnabled,
+            secureDnsEnabled = secureDnsEnabled,
             isLegalNoticeAccepted = legalAccepted,
             disabledShieldDomains = disabledShieldDomains
         )
@@ -140,6 +153,7 @@ open class UserPreferencesRepository @Inject constructor(
         val WIFI_ONLY_DOWNLOADS = booleanPreferencesKey("wifi_only_downloads")
         val AD_BLOCKING_ENABLED = booleanPreferencesKey("ad_blocking_enabled")
         val POPUP_BLOCKING_ENABLED = booleanPreferencesKey("popup_blocking_enabled")
+        val SECURE_DNS_ENABLED = booleanPreferencesKey("secure_dns_enabled")
         val LEGAL_NOTICE_ACCEPTED = booleanPreferencesKey("legal_notice_accepted")
         val DISABLED_SHIELD_DOMAINS = stringSetPreferencesKey("disabled_shield_domains")
     }
@@ -178,6 +192,7 @@ open class UserPreferencesRepository @Inject constructor(
                 val wifiOnly = preferences[Keys.WIFI_ONLY_DOWNLOADS] ?: false
                 val adBlocking = preferences[Keys.AD_BLOCKING_ENABLED] ?: true
                 val popupBlocking = preferences[Keys.POPUP_BLOCKING_ENABLED] ?: true
+                val secureDns = preferences[Keys.SECURE_DNS_ENABLED] ?: false
                 val legalAccepted = preferences[Keys.LEGAL_NOTICE_ACCEPTED] ?: false
                 val disabledShieldDomains = (preferences[Keys.DISABLED_SHIELD_DOMAINS] ?: emptySet())
                     .mapNotNull { normalizeShieldDomain(it).takeIf(String::isNotEmpty) }
@@ -189,9 +204,13 @@ open class UserPreferencesRepository @Inject constructor(
                         ?.putBoolean("legal_accepted", legalAccepted)
                         ?.putString("theme", theme.name)
                         ?.putString("accent_color_v2", accentColor.name)
+                        ?.putString("decoder", decoder.name)
+                        ?.putString("hold_speed", holdSpeed.name)
+                        ?.putInt("skip_duration", skipDuration.seconds)
                         ?.putString("player_orientation", playerOrientation.name)
                         ?.putBoolean("ad_blocking_enabled", adBlocking)
                         ?.putBoolean("popup_blocking_enabled", popupBlocking)
+                        ?.putBoolean("secure_dns_enabled", secureDns)
                         ?.putStringSet("disabled_shield_domains", HashSet(disabledShieldDomains))
                         ?.apply()
                 }
@@ -207,6 +226,7 @@ open class UserPreferencesRepository @Inject constructor(
                     wifiOnlyDownloads = wifiOnly,
                     adBlockingEnabled = adBlocking,
                     popupBlockingEnabled = popupBlocking,
+                    secureDnsEnabled = secureDns,
                     isLegalNoticeAccepted = legalAccepted,
                     disabledShieldDomains = disabledShieldDomains
                 )
@@ -227,18 +247,21 @@ open class UserPreferencesRepository @Inject constructor(
     }
 
     suspend fun setDecoder(decoder: DecoderPreference) {
+        runCatching { fastStartupPrefs?.edit()?.putString("decoder", decoder.name)?.apply() }
         context.userDataStore.edit { preferences ->
             preferences[Keys.DECODER] = decoder.name
         }
     }
 
     suspend fun setHoldSpeed(holdSpeed: HoldSpeedPreference) {
+        runCatching { fastStartupPrefs?.edit()?.putString("hold_speed", holdSpeed.name)?.apply() }
         context.userDataStore.edit { preferences ->
             preferences[Keys.HOLD_SPEED] = holdSpeed.name
         }
     }
 
     suspend fun setSkipDuration(skipDuration: SkipDurationPreference) {
+        runCatching { fastStartupPrefs?.edit()?.putInt("skip_duration", skipDuration.seconds)?.apply() }
         context.userDataStore.edit { preferences ->
             preferences[Keys.SKIP_DURATION] = skipDuration.seconds
         }
@@ -274,6 +297,13 @@ open class UserPreferencesRepository @Inject constructor(
         runCatching { fastStartupPrefs?.edit()?.putBoolean("popup_blocking_enabled", enabled)?.apply() }
         context.userDataStore.edit { preferences ->
             preferences[Keys.POPUP_BLOCKING_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setSecureDnsEnabled(enabled: Boolean) {
+        runCatching { fastStartupPrefs?.edit()?.putBoolean("secure_dns_enabled", enabled)?.apply() }
+        context.userDataStore.edit { preferences ->
+            preferences[Keys.SECURE_DNS_ENABLED] = enabled
         }
     }
 

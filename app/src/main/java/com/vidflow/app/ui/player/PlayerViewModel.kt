@@ -57,12 +57,21 @@ object PlayerLaunchCache {
 }
 
 @HiltViewModel
-class PlayerViewModel @Inject constructor(
+class PlayerViewModel internal constructor(
     savedStateHandle: SavedStateHandle,
     private val downloadRepository: DownloadRepository,
     private val userPreferencesRepository: UserPreferencesRepository,
-    @ApplicationContext private val context: Context
+    private val context: Context,
+    testController: MpvPlayerController? = null
 ) : ViewModel() {
+
+    @Inject
+    constructor(
+        savedStateHandle: SavedStateHandle,
+        downloadRepository: DownloadRepository,
+        userPreferencesRepository: UserPreferencesRepository,
+        @ApplicationContext context: Context
+    ) : this(savedStateHandle, downloadRepository, userPreferencesRepository, context, null)
 
     companion object {
         private val persistenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -72,25 +81,13 @@ class PlayerViewModel @Inject constructor(
         ?: savedStateHandle.get<String>("downloadId")?.toLongOrNull()
         ?: 0L
 
-    var playerController: MpvPlayerController = MpvPlayerController(context)
+    var playerController: MpvPlayerController = testController ?: MpvPlayerController(context)
         internal set
 
     var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
         internal set
 
-    private var isTestInstance = false
-
-    // Secondary constructor for JVM unit testing with a mock controller
-    internal constructor(
-        savedStateHandle: SavedStateHandle,
-        downloadRepository: DownloadRepository,
-        userPreferencesRepository: UserPreferencesRepository,
-        context: Context,
-        testController: MpvPlayerController
-    ) : this(savedStateHandle, downloadRepository, userPreferencesRepository, context) {
-        this.playerController = testController
-        this.isTestInstance = true
-    }
+    private val isTestInstance: Boolean = testController != null
 
     private var currentPreferences: UserPreferences = userPreferencesRepository.getCachedInitialPreferences()
     private val initialCachedDownload: DownloadEntity? =

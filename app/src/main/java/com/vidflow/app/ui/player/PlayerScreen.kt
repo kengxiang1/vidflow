@@ -145,13 +145,12 @@ private enum class DragType {
 }
 
 /**
- * Session-scoped memory for player brightness & volume so that within the same app session,
- * opening another video remembers the user's last player brightness and volume while still
- * restoring normal device brightness & volume whenever the user exits the player.
+ * Session-scoped memory for player brightness so that within the same app session,
+ * opening another video remembers the user's last player brightness while still
+ * restoring normal window brightness whenever the user exits the player.
  */
 private object PlayerSessionState {
     var savedBrightnessPercent: Float? = null
-    var savedVolumePercent: Float? = null
 }
 
 /**
@@ -360,15 +359,15 @@ fun PlayerScreen(
     // Audio Manager setup
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
-    val originalDeviceVolume = remember { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }
 
     var showVolumeHud by remember { mutableStateOf(false) }
     var isDraggingVolume by remember { mutableStateOf(false) }
     var volumeHudEventId by remember { mutableIntStateOf(0) }
     var volumePercent by remember {
-        val initialVol = PlayerSessionState.savedVolumePercent
-            ?: (originalDeviceVolume.toFloat() / maxVolume.toFloat()).coerceIn(0f, 1f)
-        mutableFloatStateOf(initialVol)
+        val currentVol = runCatching {
+            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
+        }.getOrDefault(0.5f).coerceIn(0f, 1f)
+        mutableFloatStateOf(currentVol)
     }
 
     var showBrightnessHud by remember { mutableStateOf(false) }
@@ -457,15 +456,6 @@ fun PlayerScreen(
             }
         }
 
-        // Apply session-remembered player volume if set in this session
-        PlayerSessionState.savedVolumePercent?.let { savedVol ->
-            volumePercent = savedVol
-            val targetVolInt = (savedVol * maxVolume).roundToInt().coerceIn(0, maxVolume)
-            runCatching {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVolInt, 0)
-            }
-        }
-
         onDispose {
             // Revert window brightness override to normal system brightness (-1.0f)
             window?.let { w ->
@@ -473,17 +463,13 @@ fun PlayerScreen(
                 lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 w.attributes = lp
             }
-            // Revert device media volume to original pre-player volume
-            runCatching {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, originalDeviceVolume, 0)
-            }
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
-    // Lifecycle observer for ON_STOP / ON_RESUME so leaving the app also reverts brightness & volume
+    // Lifecycle observer for ON_STOP / ON_RESUME so leaving the app also reverts brightness override
     DisposableEffect(lifecycleOwner) {
         val window = activity?.window
         val observer = LifecycleEventObserver { _, event ->
@@ -497,25 +483,18 @@ fun PlayerScreen(
                             w.attributes = lp
                         }
                     }
-                    PlayerSessionState.savedVolumePercent?.let { savedVol ->
-                        volumePercent = savedVol
-                        val targetVolInt = (savedVol * maxVolume).roundToInt().coerceIn(0, maxVolume)
-                        runCatching {
-                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVolInt, 0)
-                        }
-                    }
+                    volumePercent = runCatching {
+                        audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
+                    }.getOrDefault(volumePercent).coerceIn(0f, 1f)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     controller.pause()
                     viewModel.onPauseOrStop()
-                    // Revert brightness and volume when user backgrounds the app
+                    // Revert brightness override when user backgrounds the app
                     window?.let { w ->
                         val lp = w.attributes
                         lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                         w.attributes = lp
-                    }
-                    runCatching {
-                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, originalDeviceVolume, 0)
                     }
                 }
                 else -> {}
@@ -620,13 +599,19 @@ fun PlayerScreen(
                             dragAnchorY = currentPos.y
                             dragAnchorX = currentPos.x
                             dragStartBrightness = brightnessPercent
-                            dragStartVolume = volumePercent
 
                             if (!holdSpeedTriggered) {
                                 if (abs(dy) > abs(dx)) {
                                     when {
                                         startPos.x < screenWidth * 0.30f -> currentDragType = DragType.BRIGHTNESS
-                                        startPos.x > screenWidth * 0.70f -> currentDragType = DragType.VOLUME
+                                        startPos.x > screenWidth * 0.70f -> {
+                                            currentDragType = DragType.VOLUME
+                                            val liveVol = runCatching {
+                                                audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume.toFloat()
+                                            }.getOrDefault(volumePercent).coerceIn(0f, 1f)
+                                            volumePercent = liveVol
+                                            dragStartVolume = liveVol
+                                        }
                                         else -> currentDragType = DragType.FULLSCREEN_SWIPE
                                     }
                                 } else {
@@ -678,7 +663,6 @@ fun PlayerScreen(
                                 DragType.VOLUME -> {
                                     val newVol = (dragStartVolume + verticalDeltaRatio).coerceIn(0.0f, 1.0f)
                                     volumePercent = newVol
-                                    PlayerSessionState.savedVolumePercent = newVol
                                     val targetVolInt = (newVol * maxVolume).roundToInt().coerceIn(0, maxVolume)
                                     runCatching {
                                         audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVolInt, 0)

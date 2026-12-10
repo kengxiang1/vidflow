@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 enum class DownloadSortOption(val displayName: String) {
@@ -227,30 +228,15 @@ class DownloadsViewModel @Inject constructor(
     }
 
     fun pauseDownload(id: Long) {
-        viewModelScope.launch {
-            downloadManager.cancelActiveJob(id)
-            repository.pauseDownload(id)
-            if (DownloadService.isRunning) {
-                DownloadService.pause(context, id)
-            }
-        }
+        downloadManager.pauseDownload(id)
     }
 
     fun resumeDownload(id: Long) {
-        viewModelScope.launch {
-            repository.resumeDownload(id)
-            DownloadService.resume(context, id)
-        }
+        DownloadService.resume(context, id)
     }
 
     fun deleteDownload(id: Long, deleteLocalFile: Boolean = true) {
-        viewModelScope.launch {
-            downloadManager.cancelActiveJob(id)
-            repository.deleteDownload(id, deleteLocalFile)
-            if (DownloadService.isRunning) {
-                DownloadService.cancel(context, id)
-            }
-        }
+        downloadManager.deleteDownload(id, deleteLocalFile)
     }
 
     fun renameDownload(id: Long, newName: String) {
@@ -400,6 +386,89 @@ class DownloadsViewModel @Inject constructor(
                 } catch (_: Exception) {
                 }
                 withContext(Dispatchers.Main) { onDone() }
+            }
+        }
+    }
+
+    private val inFlightFallbackThumbs = ConcurrentHashMap.newKeySet<Long>()
+    private val failedFallbackThumbIds = ConcurrentHashMap.newKeySet<Long>()
+
+    /**
+     * Generates and persists a fallback thumbnail once for completed videos that don't yet have one,
+     * avoiding repeated MediaMetadataRetriever decoding during list scrolling.
+     */
+    fun ensureFallbackThumbnail(download: DownloadEntity) {
+        if (download.status != DownloadStatus.COMPLETED || download.filePath.isBlank()) return
+        if (failedFallbackThumbIds.contains(download.id)) return
+        if (!inFlightFallbackThumbs.add(download.id)) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val videoFile = File(download.filePath)
+            if (!videoFile.exists() || videoFile.length() <= 0L) {
+                failedFallbackThumbIds.add(download.id)
+                inFlightFallbackThumbs.remove(download.id)
+                return@launch
+            }
+            val retriever = MediaMetadataRetriever()
+            var bitmap: Bitmap? = null
+            try {
+                var extractedDurMs = 0L
+                runCatching {
+                    retriever.setDataSource(videoFile.absolutePath)
+                    extractedDurMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    val targetTimeUs = if (extractedDurMs > 10_000L) {
+                        (extractedDurMs * 0.15).toLong().coerceAtMost(30_000L) * 1000L
+                    } else {
+                        1_000_000L
+                    }
+                    bitmap = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 480, 270)
+                            ?: retriever.getScaledFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST, 480, 270)
+                    } else null)
+                        ?: retriever.getFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: retriever.frameAtTime
+                }
+
+                if (bitmap == null) {
+                    bitmap = runCatching {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ThumbnailUtils.createVideoThumbnail(videoFile, Size(480, 270), null)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            ThumbnailUtils.createVideoThumbnail(videoFile.absolutePath, android.provider.MediaStore.Images.Thumbnails.MINI_KIND)
+                        }
+                    }.getOrNull()
+                }
+
+                val finalBmp = bitmap
+                if (finalBmp != null && !finalBmp.isRecycled) {
+                    val thumbDir = File(context.filesDir, "thumbnails").apply { mkdirs() }
+                    download.thumbnailPath?.let { oldPath ->
+                        val oldFile = File(oldPath)
+                        if (oldFile.exists()) {
+                            runCatching { oldFile.delete() }
+                        }
+                    }
+                    val newThumbFile = File(thumbDir, "thumb_${download.id}_fallback_${System.currentTimeMillis()}.jpg")
+                    FileOutputStream(newThumbFile).use { out ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                    }
+                    repository.updateThumbnail(download.id, newThumbFile.absolutePath)
+                    if (download.durationMs <= 0L && extractedDurMs > 0L) {
+                        repository.updatePlaybackPosition(download.id, download.lastPositionMs, extractedDurMs)
+                    }
+                } else {
+                    failedFallbackThumbIds.add(download.id)
+                }
+            } catch (_: Exception) {
+                failedFallbackThumbIds.add(download.id)
+            } finally {
+                if (bitmap != null && !bitmap.isRecycled) {
+                    bitmap?.recycle()
+                }
+                runCatching { retriever.release() }
+                inFlightFallbackThumbs.remove(download.id)
             }
         }
     }

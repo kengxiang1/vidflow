@@ -70,6 +70,8 @@ class FakeUserPreferencesRepository(
 ) : UserPreferencesRepository(context) {
     override val userPreferencesFlow: Flow<UserPreferences>
         get() = preferencesFlow
+
+    override fun getCachedInitialPreferences(): UserPreferences = preferencesFlow.value
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -246,6 +248,48 @@ class PlayerViewModelTest {
 
         assertEquals(DecoderPreference.HW_PLUS, fakeController.selectedDecoderMode.value)
         assertEquals("HW_PLUS", downloadRepository.updatedDecoderOverride)
+
+        viewModel.viewModelScope.cancel()
+    }
+
+    @Test
+    fun `frame-0 PlayerLaunchCache launch honors cached decoder, holdSpeed, and skipDuration immediately`() = runTest(testDispatcher) {
+        val testEntity = DownloadEntity(
+            id = 77L,
+            url = "https://example.com/cached.mp4",
+            fileName = "cached.mp4",
+            filePath = "/storage/cached.mp4",
+            lastPositionMs = 5000L,
+            durationMs = 90000L,
+            decoderOverride = null
+        )
+        downloadRepository.downloads[77L] = testEntity
+        userPreferencesRepository.preferencesFlow.value = UserPreferences(
+            decoder = DecoderPreference.HW_PLUS,
+            holdSpeed = HoldSpeedPreference.SPEED_8X,
+            skipDuration = SkipDurationPreference.SKIP_30
+        )
+
+        PlayerLaunchCache.preloadedDownload = testEntity
+        val viewModel: PlayerViewModel
+        try {
+            viewModel = PlayerViewModel(
+                savedStateHandle = SavedStateHandle(mapOf("downloadId" to 77L)),
+                downloadRepository = downloadRepository,
+                userPreferencesRepository = userPreferencesRepository,
+                context = fakeContext,
+                testController = fakeController
+            ).apply {
+                ioDispatcher = testDispatcher
+            }
+        } finally {
+            PlayerLaunchCache.preloadedDownload = null
+        }
+
+        // Assert synchronously BEFORE advancing coroutines (frame 0)
+        assertEquals(DecoderPreference.HW_PLUS, fakeController.selectedDecoderMode.value)
+        assertEquals(30, viewModel.uiState.value.skipDurationSec)
+        assertEquals(8.0f, viewModel.uiState.value.defaultHoldSpeed)
 
         viewModel.viewModelScope.cancel()
     }

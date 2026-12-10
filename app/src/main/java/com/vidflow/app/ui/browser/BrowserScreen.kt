@@ -45,6 +45,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -80,6 +82,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
@@ -208,6 +211,10 @@ private val ShieldIcon: ImageVector by lazy {
  */
 private const val SNIFFER_INJECTION_JS = """
 (function() {
+    if (window.__vidflowLinkHandlerInstalled) {
+        if (window.__vidflowEnsureViewport) window.__vidflowEnsureViewport();
+        return;
+    }
     if (!window.VidFlowBridge && window.VidFlowSniffer) {
         window.VidFlowBridge = window.VidFlowSniffer;
     }
@@ -344,21 +351,41 @@ private const val SNIFFER_INJECTION_JS = """
             } catch (_) {}
         } catch (e) {}
     }
+    window.__vidflowEnsureViewport = enableViewportPinchZoom;
     enableViewportPinchZoom();
 
-    if (!window.__vidflowViewportObserverInstalled && window.MutationObserver && document.documentElement) {
-        window.__vidflowViewportObserverInstalled = true;
-        try {
-            var vpObserver = new MutationObserver(function() {
-                enableViewportPinchZoom();
-            });
-            vpObserver.observe(document.documentElement, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ['content']
-            });
-        } catch (e) {}
+    if (!window.__vidflowViewportObserverInstalled && window.MutationObserver) {
+        var vpTarget = document.head || document.documentElement;
+        if (vpTarget) {
+            window.__vidflowViewportObserverInstalled = true;
+            try {
+                var vpObserver = new MutationObserver(function(mutations) {
+                    var relevant = false;
+                    for (var i = 0; i < mutations.length; i++) {
+                        var m = mutations[i];
+                        if (m.type === 'attributes') {
+                            var t = m.target;
+                            if (t && t.tagName === 'META' && ((t.getAttribute('name') || '').toLowerCase() === 'viewport')) {
+                                relevant = true;
+                                break;
+                            }
+                        } else if ((m.addedNodes && m.addedNodes.length) || (m.removedNodes && m.removedNodes.length)) {
+                            relevant = true;
+                            break;
+                        }
+                    }
+                    if (!relevant) return;
+                    if (window.__vidflowVpTimer) clearTimeout(window.__vidflowVpTimer);
+                    window.__vidflowVpTimer = setTimeout(enableViewportPinchZoom, 250);
+                });
+                vpObserver.observe(vpTarget, {
+                    childList: true,
+                    subtree: vpTarget === document.head,
+                    attributes: true,
+                    attributeFilter: ['content']
+                });
+            } catch (e) {}
+        }
     }
 
     if (window.__vidflowLinkHandlerInstalled) return;
@@ -806,6 +833,9 @@ fun BrowserScreen(
             addJavascriptInterface(bridgeObject, "VidFlowSniffer")
 
             webViewClient = object : WebViewClient() {
+                var lastLoadResourceRescanMs = 0L
+                var lastPreviewCaptureMs = 0L
+
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest
@@ -897,7 +927,11 @@ fun BrowserScreen(
                             contentType = inferMediaContentTypeHint(url),
                             tabId = boundTabId
                         )
-                        view.evaluateJavascript(viewModel.videoSnifferEngine.getDomVideoSnifferScript(), null)
+                        val nowMs = SystemClock.uptimeMillis()
+                        if (nowMs - lastLoadResourceRescanMs >= 1500L) {
+                            lastLoadResourceRescanMs = nowMs
+                            view.evaluateJavascript(viewModel.videoSnifferEngine.getLightweightRescanScript(), null)
+                        }
                     }
                 }
 
@@ -947,6 +981,8 @@ fun BrowserScreen(
 
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                     super.onPageStarted(view, url, favicon)
+                    lastPreviewCaptureMs = 0L
+                    lastLoadResourceRescanMs = 0L
                     val currentUrl = url ?: ""
                     if (currentUrl.isNotBlank() && currentUrl != "about:blank") {
                         viewModel.setAuthoritativeTabUrl(boundTabId, currentUrl)
@@ -994,10 +1030,21 @@ fun BrowserScreen(
                     view.evaluateJavascript(viewModel.videoSnifferEngine.getDomVideoSnifferScript(), null)
                     view.evaluateJavascript(SNIFFER_INJECTION_JS, null)
 
-                    // Capture a disk-backed thumbnail preview for the Chrome Tab Switcher
+                    // Capture a disk-backed thumbnail preview for the Chrome Tab Switcher on main-looper idle
                     view.postDelayed({
-                        captureWebViewPreview(view)?.let { bmp ->
-                            viewModel.saveTabPreview(boundTabId, bmp)
+                        val nowMs = SystemClock.uptimeMillis()
+                        val shouldCapture = !viewModel.tabPreviewBitmaps.containsKey(boundTabId) ||
+                            (nowMs - lastPreviewCaptureMs >= 4_000L)
+                        if (shouldCapture && view.isAttachedToWindow && viewModel.liveWebViews[boundTabId] === view) {
+                            Looper.myQueue().addIdleHandler {
+                                if (view.isAttachedToWindow && viewModel.liveWebViews[boundTabId] === view) {
+                                    captureWebViewPreview(view)?.let { bmp ->
+                                        lastPreviewCaptureMs = SystemClock.uptimeMillis()
+                                        viewModel.saveTabPreview(boundTabId, bmp)
+                                    }
+                                }
+                                false
+                            }
                         }
                     }, 600L)
                 }
@@ -1233,6 +1280,7 @@ fun BrowserScreen(
                 if (isBlankTab) {
                     BrowserStartPage(
                         isShieldActive = uiState.isEffectiveShieldActive,
+                        isSecureDnsActive = uiState.secureDnsEnabled,
                         tabsCount = uiState.tabs.size,
                         onOpenTabs = {
                             showTabSwitcher = true
@@ -2330,6 +2378,50 @@ fun BrowserScreen(
                             )
                         }
 
+                        Spacer(modifier = Modifier.height(Spacing.s12))
+                        HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(modifier = Modifier.height(Spacing.s12))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = Spacing.s12)) {
+                                Text(
+                                    text = "1.1.1.1 Secure DNS",
+                                    style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (uiState.secureDnsEnabled) "Active (Cloudflare DoH)" else "Using device DNS",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = uiState.secureDnsEnabled,
+                                onCheckedChange = {
+                                    viewModel.toggleSecureDns {
+                                        activeWebView?.let { wv ->
+                                            val page = wv.url
+                                            if (!page.isNullOrBlank() && page != "about:blank") {
+                                                wv.reload()
+                                            }
+                                        }
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                    checkedTrackColor = MaterialTheme.colorScheme.primary,
+                                    checkedBorderColor = MaterialTheme.colorScheme.primary,
+                                    uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    uncheckedTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    uncheckedBorderColor = MaterialTheme.colorScheme.outline
+                                )
+                            )
+                        }
+
                         Spacer(modifier = Modifier.height(Spacing.s16))
                         HorizontalDivider(thickness = Dp.Hairline, color = MaterialTheme.colorScheme.outlineVariant)
                         Spacer(modifier = Modifier.height(Spacing.s16))
@@ -2864,9 +2956,11 @@ private fun ChromeTabSwitcherOverlay(
  * Clean Google Chrome-styled New Tab start page shown when a tab is on "about:blank".
  * Strictly adheres to Google Play Compliance (no quick-link tiles to prohibited sites).
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun BrowserStartPage(
     isShieldActive: Boolean,
+    isSecureDnsActive: Boolean,
     tabsCount: Int,
     onOpenTabs: () -> Unit,
     onPillClicked: () -> Unit = {}
@@ -2958,9 +3052,10 @@ private fun BrowserStartPage(
             Spacer(modifier = Modifier.height(Spacing.s24))
 
             // Status & Open Tabs Row
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(Spacing.s8),
-                verticalAlignment = Alignment.CenterVertically
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.s8, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(Spacing.s8),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2981,6 +3076,29 @@ private fun BrowserStartPage(
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = if (isShieldActive) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+
+                if (isSecureDnsActive) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(AppShapes.full)
+                            .background(MaterialTheme.colorScheme.surfaceContainer)
+                            .height(Sizes.chip).padding(horizontal = Spacing.s12 + Spacing.s2)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Dns,
+                            contentDescription = null,
+                            tint = VidFlowTheme.colors.success,
+                            modifier = Modifier.size(Sizes.iconSmall)
+                        )
+                        Spacer(modifier = Modifier.width(Spacing.s8))
+                        Text(
+                            text = "1.1.1.1 DNS",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
 
                 if (tabsCount > 1) {

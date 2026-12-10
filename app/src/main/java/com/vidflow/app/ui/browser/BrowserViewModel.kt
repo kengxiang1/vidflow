@@ -12,12 +12,14 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vidflow.app.data.network.SecureDnsManager
 import com.vidflow.app.data.preferences.BrowsingDataCleaner
 import com.vidflow.app.data.preferences.UserPreferencesRepository
 import com.vidflow.app.util.UrlUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -33,6 +35,7 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 
@@ -61,6 +64,7 @@ data class BrowserUiState(
     val disabledShieldDomains: Set<String> = emptySet(),
     val adBlockingEnabled: Boolean = true,
     val popupBlockingEnabled: Boolean = true,
+    val secureDnsEnabled: Boolean = false,
     val isPopupBlockedNotification: String? = null,
     val filterRulesCount: Int = 0
 ) {
@@ -73,6 +77,7 @@ class BrowserViewModel @Inject constructor(
     val adBlockEngine: AdBlockEngine,
     val videoSnifferEngine: VideoSnifferEngine,
     val shieldStateHolder: ShieldStateHolder,
+    val secureDnsManager: SecureDnsManager,
     private val preferencesRepository: UserPreferencesRepository,
     private val browsingDataCleaner: BrowsingDataCleaner,
     @ApplicationContext private val context: Context
@@ -100,6 +105,14 @@ class BrowserViewModel @Inject constructor(
     // Tab ID -> Live authoritative top-level URL & per-tab blocked request counts (safe for WebView IO thread)
     private val tabCurrentUrls = ConcurrentHashMap<String, String>()
     private val tabBlockedCounts = ConcurrentHashMap<String, AtomicInteger>()
+    private val dirtyBlockedTabIds = ConcurrentHashMap.newKeySet<String>()
+    private val blockedFlushScheduled = AtomicBoolean(false)
+    private var blockedCountFlushJob: Job? = null
+    private var persistTabsJob: Job? = null
+
+    // Per-tab page generation & parent jobs so stale metadata probes never leak across navigations
+    private val tabPageGeneration = ConcurrentHashMap<String, AtomicInteger>()
+    private val tabProbeParentJobs = ConcurrentHashMap<String, Job>()
 
     // Tab ID -> Live WebView instance so switching BottomNav or switching tabs never reloads or blanks out!
     val liveWebViews = ConcurrentHashMap<String, WebView>()
@@ -176,11 +189,13 @@ class BrowserViewModel @Inject constructor(
             )
         },
         _isPopupBlockedNotification,
-        adBlockEngine.filterRulesCount
-    ) { baseState, popupNotif, filterRules ->
+        adBlockEngine.filterRulesCount,
+        secureDnsManager.isEnabled
+    ) { baseState, popupNotif, filterRules, secureDnsEnabled ->
         baseState.copy(
             isPopupBlockedNotification = popupNotif,
-            filterRulesCount = filterRules
+            filterRulesCount = filterRules,
+            secureDnsEnabled = secureDnsEnabled
         )
     }.stateIn(
         scope = viewModelScope,
@@ -194,7 +209,8 @@ class BrowserViewModel @Inject constructor(
             ),
             disabledShieldDomains = initialShield.disabledShieldDomains,
             adBlockingEnabled = initialShield.adBlockingEnabled,
-            popupBlockingEnabled = initialShield.popupBlockingEnabled
+            popupBlockingEnabled = initialShield.popupBlockingEnabled,
+            secureDnsEnabled = secureDnsManager.isEnabled.value
         )
     )
 
@@ -217,6 +233,7 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun resetTabBlockedCount(tabId: String) {
+        dirtyBlockedTabIds.remove(tabId)
         tabBlockedCounts[tabId]?.set(0)
         _tabs.update { list ->
             list.map { if (it.id == tabId && it.blockedCount != 0) it.copy(blockedCount = 0) else it }
@@ -224,10 +241,43 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun recordTabBlocked(tabId: String) {
-        val count = tabBlockedCounts.computeIfAbsent(tabId) { AtomicInteger(0) }.incrementAndGet()
-        _tabs.update { list ->
-            list.map { if (it.id == tabId) it.copy(blockedCount = count) else it }
+        tabBlockedCounts.computeIfAbsent(tabId) { AtomicInteger(0) }.incrementAndGet()
+        dirtyBlockedTabIds.add(tabId)
+        scheduleBlockedCountFlush()
+    }
+
+    private fun scheduleBlockedCountFlush() {
+        if (!blockedFlushScheduled.compareAndSet(false, true)) return
+        blockedCountFlushJob = viewModelScope.launch {
+            try {
+                delay(250L)
+                val flushedIds = dirtyBlockedTabIds.toSet()
+                if (flushedIds.isNotEmpty()) {
+                    dirtyBlockedTabIds.removeAll(flushedIds)
+                    _tabs.update { list ->
+                        list.map { tab ->
+                            if (tab.id in flushedIds) {
+                                val latest = tabBlockedCounts[tab.id]?.get() ?: tab.blockedCount
+                                if (tab.blockedCount != latest) tab.copy(blockedCount = latest) else tab
+                            } else {
+                                tab
+                            }
+                        }
+                    }
+                }
+            } finally {
+                blockedFlushScheduled.set(false)
+                if (dirtyBlockedTabIds.isNotEmpty()) {
+                    scheduleBlockedCountFlush()
+                }
+            }
         }
+    }
+
+    private fun cancelTabProbesAndBumpGeneration(tabId: String) {
+        tabPageGeneration.computeIfAbsent(tabId) { AtomicInteger(0) }.incrementAndGet()
+        tabProbeParentJobs.remove(tabId)?.cancel()
+        tabPendingProbeUrls[tabId]?.clear()
     }
 
     private fun restoreTabsFromDisk() {
@@ -287,9 +337,20 @@ class BrowserViewModel @Inject constructor(
     }
 
     private fun persistTabsToDisk() {
+        persistTabsJob?.cancel()
+        persistTabsJob = viewModelScope.launch {
+            delay(300L)
+            val currentTabs = _tabs.value
+            val activeId = _activeTabId.value
+            withContext(Dispatchers.IO) {
+                writeTabsSnapshotToPrefs(currentTabs, activeId)
+            }
+        }
+    }
+
+    private fun writeTabsSnapshotToPrefs(currentTabs: List<BrowserTab>, activeId: String) {
         runCatching {
             val sp = prefs ?: return
-            val currentTabs = _tabs.value
             val arr = JSONArray()
             for (tab in currentTabs) {
                 val obj = JSONObject().apply {
@@ -301,7 +362,7 @@ class BrowserViewModel @Inject constructor(
             }
             sp.edit()
                 .putString("saved_tabs_json", arr.toString())
-                .putString("saved_active_tab_id", _activeTabId.value)
+                .putString("saved_active_tab_id", activeId)
                 .apply()
         }
     }
@@ -401,6 +462,9 @@ class BrowserViewModel @Inject constructor(
             // Keep at least one tab open
             val freshTab = BrowserTab()
             tabAccessOrder.clear()
+            tabProbeParentJobs.keys.toList().forEach { cancelTabProbesAndBumpGeneration(it) }
+            tabPageGeneration.clear()
+            dirtyBlockedTabIds.clear()
             viewModelScope.launch(Dispatchers.IO) {
                 runCatching {
                     tabPreviewsDir.listFiles()?.forEach { it.delete() }
@@ -418,6 +482,9 @@ class BrowserViewModel @Inject constructor(
             return
         }
 
+        cancelTabProbesAndBumpGeneration(tabId)
+        tabPageGeneration.remove(tabId)
+        dirtyBlockedTabIds.remove(tabId)
         tabDetectedVideos.remove(tabId)
         tabCurrentUrls.remove(tabId)
         tabBlockedCounts.remove(tabId)
@@ -518,8 +585,8 @@ class BrowserViewModel @Inject constructor(
 
         // Reset detected videos for this tab if navigating to a different page
         if (previousUrl != null && previousUrl != "about:blank" && !isSamePage(previousUrl, trimmed)) {
+            cancelTabProbesAndBumpGeneration(tabId)
             tabDetectedVideos[tabId]?.clear()
-            tabPendingProbeUrls[tabId]?.clear()
             tabKnownAdUrls[tabId]?.clear()
             if (_activeTabId.value == tabId) {
                 _detectedVideosFlow.value = emptyList()
@@ -551,8 +618,9 @@ class BrowserViewModel @Inject constructor(
     }
 
     fun navigateToNewTabState(tabId: String) {
+        cancelTabProbesAndBumpGeneration(tabId)
+        dirtyBlockedTabIds.remove(tabId)
         tabDetectedVideos[tabId]?.clear()
-        tabPendingProbeUrls[tabId]?.clear()
         tabKnownAdUrls[tabId]?.clear()
         tabCurrentUrls.remove(tabId)
         tabBlockedCounts.remove(tabId)
@@ -622,6 +690,16 @@ class BrowserViewModel @Inject constructor(
             shieldStateHolder.updateAdBlocking(true)
             preferencesRepository.setAdBlockingEnabled(true)
             onUpdated?.invoke()
+        }
+    }
+
+    fun toggleSecureDns(onApplied: ((nowEnabled: Boolean) -> Unit)? = null) {
+        val nextEnabled = !secureDnsManager.isEnabled.value
+        secureDnsManager.applyEnabledState(nextEnabled) {
+            onApplied?.invoke(nextEnabled)
+        }
+        viewModelScope.launch {
+            preferencesRepository.setSecureDnsEnabled(nextEnabled)
         }
     }
 
@@ -797,9 +875,20 @@ class BrowserViewModel @Inject constructor(
 
         if (!inspected.isDrmOrUnsupported) {
             if (!pendingSet.add(dedupKey)) return
-            viewModelScope.launch {
+            val probeGen = tabPageGeneration.computeIfAbsent(targetTabId) { AtomicInteger(0) }.get()
+            val probeParentJob = tabProbeParentJobs.compute(targetTabId) { _, existing ->
+                if (existing != null && existing.isActive) {
+                    existing
+                } else {
+                    SupervisorJob(viewModelScope.coroutineContext[Job])
+                }
+            }!!
+            viewModelScope.launch(probeParentJob) {
                 try {
                     val probed = videoSnifferEngine.probeMetadata(inspected)
+                    if (tabPageGeneration[targetTabId]?.get() != probeGen) {
+                        return@launch
+                    }
                     val probedLower = probed.url.lowercase(Locale.ROOT)
                     val probedCleanPath = probedLower.substringBefore('?').substringBefore('#')
                     val isExplicitHls = probedLower.contains(".m3u8") ||
@@ -818,6 +907,9 @@ class BrowserViewModel @Inject constructor(
 
                     if (isAd) {
                         synchronized(currentList) {
+                            if (tabPageGeneration[targetTabId]?.get() != probeGen) {
+                                return@synchronized
+                            }
                             val removed = currentList.removeAll { it.id == inspected.id || streamDedupKey(it.url) == dedupKey }
                             if (removed && _activeTabId.value == targetTabId) {
                                 sortAndEmitDetectedVideos(currentList)
@@ -827,6 +919,9 @@ class BrowserViewModel @Inject constructor(
                     }
 
                     synchronized(currentList) {
+                        if (tabPageGeneration[targetTabId]?.get() != probeGen) {
+                            return@synchronized
+                        }
                         val idx = currentList.indexOfFirst { video ->
                             video.id == inspected.id ||
                                 streamDedupKey(video.url) == dedupKey ||
@@ -1010,6 +1105,9 @@ class BrowserViewModel @Inject constructor(
     }
 
     private fun clearBrowsingDataInternal() {
+        tabProbeParentJobs.keys.toList().forEach { cancelTabProbesAndBumpGeneration(it) }
+        tabPageGeneration.clear()
+        dirtyBlockedTabIds.clear()
         runCatching {
             liveWebViews.values.forEach { wv ->
                 detachAndReleaseWebViewContext(wv)
@@ -1059,6 +1157,10 @@ class BrowserViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        persistTabsJob?.cancel()
+        writeTabsSnapshotToPrefs(_tabs.value, _activeTabId.value)
+        tabProbeParentJobs.values.forEach { it.cancel() }
+        tabProbeParentJobs.clear()
         runCatching {
             liveWebViews.values.forEach { wv ->
                 detachAndReleaseWebViewContext(wv)

@@ -86,6 +86,10 @@ dependencies {
 
     // Network
     implementation(libs.okhttp)
+    implementation(libs.okhttp.dnsoverhttps)
+
+    // WebKit
+    implementation(libs.androidx.webkit)
 
     // Coroutines
     implementation(libs.bundles.coroutines)

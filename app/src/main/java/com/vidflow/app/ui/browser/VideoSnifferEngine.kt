@@ -1159,6 +1159,11 @@ class VideoSnifferEngine @Inject constructor(
     }
 
     /**
+     * Lightweight invocation triggering a DOM/player rescan without re-parsing the full injected script.
+     */
+    fun getLightweightRescanScript(): String = "if(window.__vidflowRescan){window.__vidflowRescan();}"
+
+    /**
      * DOM sniffer JavaScript that observes <video> and <source> elements, monitors DOM mutations,
      * hooks fetch/XHR (including obfuscated #EXTM3U response bodies used by Cineby/Vidlink),
      * extracts YouTube progressive & adaptive streams from ytInitialPlayerResponse,
@@ -1168,6 +1173,11 @@ class VideoSnifferEngine @Inject constructor(
         return """
             (function() {
                 try {
+                    if (window.__vidflowSnifferInstalled) {
+                        if (window.__vidflowRescan) window.__vidflowRescan();
+                        return;
+                    }
+                    window.__vidflowSnifferInstalled = true;
                     window.__vidflowVastAdUrls = window.__vidflowVastAdUrls || {};
 
                     function isAdUrl(u) {
@@ -1613,6 +1623,7 @@ class VideoSnifferEngine @Inject constructor(
                             inspectChineseAndEmbeddedPlayers();
                         } catch(e) {}
                     }
+                    window.__vidflowRescan = rescanDomAndPlayers;
 
                     if (window.HTMLMediaElement && !window.__vidflowMediaHooked) {
                         window.__vidflowMediaHooked = true;
@@ -1797,7 +1808,16 @@ class VideoSnifferEngine @Inject constructor(
 
                     if (!window.__vidflowObserverActive && window.MutationObserver) {
                         window.__vidflowObserverActive = true;
+                        var embeddedInspectTimer = null;
+                        var scheduleEmbeddedInspect = function() {
+                            if (embeddedInspectTimer) return;
+                            embeddedInspectTimer = setTimeout(function() {
+                                embeddedInspectTimer = null;
+                                inspectChineseAndEmbeddedPlayers();
+                            }, 350);
+                        };
                         var observer = new MutationObserver(function(mutations) {
+                            var sawIframe = false;
                             for (var m = 0; m < mutations.length; m++) {
                                 var nodes = mutations[m].addedNodes;
                                 for (var n = 0; n < nodes.length; n++) {
@@ -1806,18 +1826,21 @@ class VideoSnifferEngine @Inject constructor(
                                         if (node.tagName === 'VIDEO') {
                                             inspectVideo(node);
                                         } else if (node.tagName === 'IFRAME') {
-                                            inspectChineseAndEmbeddedPlayers();
+                                            sawIframe = true;
                                         } else if (node.querySelectorAll) {
                                             var nested = node.querySelectorAll('video');
                                             for (var p = 0; p < nested.length; p++) {
                                                 inspectVideo(nested[p]);
                                             }
-                                            if (node.querySelector && node.querySelector('iframe')) {
-                                                inspectChineseAndEmbeddedPlayers();
+                                            if (!sawIframe && node.querySelector && node.querySelector('iframe')) {
+                                                sawIframe = true;
                                             }
                                         }
                                     }
                                 }
+                            }
+                            if (sawIframe) {
+                                scheduleEmbeddedInspect();
                             }
                         });
                         observer.observe(document.documentElement || document.body, { childList: true, subtree: true });

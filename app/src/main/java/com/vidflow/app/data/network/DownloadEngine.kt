@@ -13,7 +13,10 @@ import com.vidflow.app.data.local.DownloadEntity
 import com.vidflow.app.util.UrlUtils
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -665,10 +668,17 @@ internal object DownloadRequestHeaderUtils {
  * and automatic video thumbnail & duration extraction.
  */
 @Singleton
-class DownloadEngine @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val okHttpClient: OkHttpClient
+class DownloadEngine internal constructor(
+    private val context: Context,
+    private val okHttpClient: OkHttpClient,
+    private val isUrlAllowed: (String) -> Boolean
 ) {
+
+    @Inject
+    constructor(
+        @ApplicationContext context: Context,
+        okHttpClient: OkHttpClient
+    ) : this(context, okHttpClient, UrlUtils::isSafePublicHttpUrl)
 
     companion object {
         private const val TAG = "DownloadEngine"
@@ -678,6 +688,8 @@ class DownloadEngine @Inject constructor(
             "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         private const val MAX_ATTEMPTS = 5
         private const val MAX_SEGMENT_ATTEMPTS = 5
+        private const val HLS_MAX_PREFETCH_WINDOW = 4
+        private const val HLS_CHECKPOINT_INTERVAL = 15
         private val BACKOFF_DELAYS = longArrayOf(1500L, 3000L, 6000L, 10000L)
         private val CONTENT_RANGE_REGEX = """bytes\s+(\d+)-(\d+)/(\d+|\*)""".toRegex(RegexOption.IGNORE_CASE)
     }
@@ -709,9 +721,21 @@ class DownloadEngine @Inject constructor(
     private fun normalizedHost(url: String): String =
         UrlUtils.extractHost(url).ifBlank { "_default_" }
 
+    private fun logInfo(msg: String) {
+        runCatching { Log.i(TAG, msg) }
+    }
+
+    private fun logWarn(msg: String) {
+        runCatching { Log.w(TAG, msg) }
+    }
+
+    private fun logError(msg: String) {
+        runCatching { Log.e(TAG, msg) }
+    }
+
     private fun semaphoreForHost(url: String): Semaphore {
         val host = normalizedHost(url)
-        return hostSemaphores.computeIfAbsent(host) { Semaphore(2) }
+        return hostSemaphores.computeIfAbsent(host) { Semaphore(4) }
     }
 
     private suspend fun awaitHostCooldown(host: String) {
@@ -763,7 +787,7 @@ class DownloadEngine @Inject constructor(
         entity: DownloadEntity,
         onProgress: suspend (downloadedBytes: Long, totalBytes: Long, bytesPerSec: Long) -> Unit
     ): Result<DownloadResult> = withContext(Dispatchers.IO) {
-        if (!UrlUtils.isSafePublicHttpUrl(entity.url)) {
+        if (!isUrlAllowed(entity.url)) {
             return@withContext Result.failure(NonRetryableException("Unsafe or unsupported URL"))
         }
 
@@ -805,7 +829,7 @@ class DownloadEngine @Inject constructor(
                     awaitHostCooldown(host)
                     val response = okHttpClient.newCall(request).execute()
                     response.use { resp ->
-                        if (!UrlUtils.isSafePublicHttpUrl(resp.request.url.toString())) {
+                        if (!isUrlAllowed(resp.request.url.toString())) {
                             throw NonRetryableException("Unsafe or unsupported URL")
                         }
                         val contentType = resp.header("Content-Type")?.lowercase(Locale.ROOT) ?: ""
@@ -870,7 +894,7 @@ class DownloadEngine @Inject constructor(
 
                         // [B-01] If response is 416 (Range Not Satisfiable): delete .part and restart without Range.
                         if (sentRange && code == 416) {
-                            Log.w(TAG, "id=${entity.id} HTTP 416 Range Not Satisfiable, restarting without Range")
+                            logWarn("id=${entity.id} HTTP 416 Range Not Satisfiable, restarting without Range")
                             partFile.delete()
                             sendRange = false
                             restartLoop = true
@@ -882,7 +906,7 @@ class DownloadEngine @Inject constructor(
                         if (code == 403 || code == 400) {
                             val nextMode = nextHeaderMode(headerMode, entity.referer)
                             if (nextMode != null) {
-                                Log.w(TAG, "id=${entity.id} HTTP $code with $headerMode, retrying with $nextMode")
+                                logWarn("id=${entity.id} HTTP $code with $headerMode, retrying with $nextMode")
                                 headerMode = nextMode
                                 restartLoop = true
                                 return@use
@@ -896,8 +920,7 @@ class DownloadEngine @Inject constructor(
                                     )
                                 }
                                 if (attempt == MAX_ATTEMPTS && !forceNoRangeForRun) {
-                                    Log.w(
-                                        TAG,
+                                    logWarn(
                                         "id=${entity.id} HTTP 403 persisted on Range request at final attempt, restarting without Range"
                                     )
                                     partFile.delete()
@@ -920,13 +943,13 @@ class DownloadEngine @Inject constructor(
                                 bumpHostCooldown(host, retryAfterMs ?: 1500L)
                                 bumpHostPacing(host)
                             }
-                            Log.w(TAG, "id=${entity.id} Retryable HTTP $code ${resp.message} (attempt $attempt/$MAX_ATTEMPTS)")
+                            logWarn("id=${entity.id} Retryable HTTP $code ${resp.message} (attempt $attempt/$MAX_ATTEMPTS)")
                             throw HttpStatusException(code, "HTTP server/rate error code: $code ${resp.message}")
                         }
 
                         // 4xx errors are non-retryable (except 416/429/fallback handled above)
                         if (code in 400..499) {
-                            Log.e(TAG, "id=${entity.id} Non-retryable HTTP $code ${resp.message} url=${entity.url}")
+                            logError("id=${entity.id} Non-retryable HTTP $code ${resp.message} url=${entity.url}")
                             throw NonRetryableException("HTTP error code: $code ${resp.message}")
                         }
 
@@ -1145,7 +1168,7 @@ class DownloadEngine @Inject constructor(
             selectedArea = bestVariant.resolutionArea
 
             val resolvedVariantUrl = HlsPlaylistParser.resolveUrl(playlistUrl, bestVariant.uri)
-            if (!UrlUtils.isSafePublicHttpUrl(resolvedVariantUrl)) {
+            if (!isUrlAllowed(resolvedVariantUrl)) {
                 throw NonRetryableException("Unsafe or unsupported URL")
             }
             val (fetchedMediaText, fetchedMediaUrl, usedVariantMode) = fetchTextWithFallback(
@@ -1167,11 +1190,11 @@ class DownloadEngine @Inject constructor(
 
         // Validate all segment and key URLs against SSRF before fetching
         for (segment in parsedPlaylist.segments) {
-            if (!UrlUtils.isSafePublicHttpUrl(segment.url)) {
+            if (!isUrlAllowed(segment.url)) {
                 throw NonRetryableException("Unsafe or unsupported URL")
             }
             val keyUri = segment.keySpec?.uri
-            if (keyUri != null && !UrlUtils.isSafePublicHttpUrl(keyUri)) {
+            if (keyUri != null && !isUrlAllowed(keyUri)) {
                 throw NonRetryableException("Unsafe or unsupported URL")
             }
         }
@@ -1202,7 +1225,7 @@ class DownloadEngine @Inject constructor(
         } catch (e: NonRetryableException) {
             throw e
         } catch (e: Exception) {
-            Log.w(TAG, "id=${entity.id} Failed to refresh HLS playlist: ${e.message}")
+            logWarn("id=${entity.id} Failed to refresh HLS playlist: ${e.message}")
             null
         }
     }
@@ -1290,163 +1313,202 @@ class DownloadEngine @Inject constructor(
 
                 val outputStream = FileOutputStream(partFile, isResuming)
                 try {
-                    while (index < segments.size) {
-                        currentCoroutineContext().ensureActive()
-                        val segment = segments[index]
-                        val segmentHost = normalizedHost(segment.url)
-                        val pacingMs = hostPacingMs[segmentHost]?.get() ?: 0L
-                        if (pacingMs > 0L) {
-                            delay(pacingMs)
+                    coroutineScope {
+                        val inFlight = LinkedHashMap<Int, Deferred<Result<Pair<ByteArray, HeaderMode>>>>()
+                        fun cancelPrefetch() {
+                            inFlight.values.forEach { it.cancel() }
+                            inFlight.clear()
                         }
-
                         try {
-                            val (rawSegmentBytes, segHeaderMode) = fetchBytesWithRetry(
-                                entity = entity,
-                                url = segment.url,
-                                initialHeaderMode = activeHeaderMode,
-                                label = "Segment #$index",
-                                headerModeLocked = headerModeLocked
-                            )
-                            if (!headerModeLocked || segHeaderMode != HeaderMode.MINIMAL) {
-                                activeHeaderMode = segHeaderMode
-                            }
-
-                            val keySpec = segment.keySpec
-                            val decryptedBytes = if (keySpec != null) {
-                                val keyBytes = keyCache[keySpec.uri] ?: run {
-                                    val (fetchedKey, keyHeaderMode) = fetchBytesWithRetry(
-                                        entity = entity,
-                                        url = keySpec.uri,
-                                        initialHeaderMode = activeHeaderMode,
-                                        label = "HLS key",
-                                        headerModeLocked = headerModeLocked
-                                    )
-                                    if (!headerModeLocked || keyHeaderMode != HeaderMode.MINIMAL) {
-                                        activeHeaderMode = keyHeaderMode
-                                    }
-                                    if (fetchedKey.size != 16) {
-                                        throw IOException("Invalid AES-128 key length: ${fetchedKey.size}")
-                                    }
-                                    keyCache[keySpec.uri] = fetchedKey
-                                    fetchedKey
+                            while (index < segments.size) {
+                                currentCoroutineContext().ensureActive()
+                                val segment = segments[index]
+                                val segmentHost = normalizedHost(segment.url)
+                                val pacingMs = hostPacingMs[segmentHost]?.get() ?: 0L
+                                if (pacingMs > 0L) {
+                                    cancelPrefetch()
+                                    delay(pacingMs)
                                 }
-                                val ivBytes = HlsPlaylistParser.resolveIv(keySpec, segment.sequenceNumber)
+
+                                val desiredWindow = if (!headerModeLocked || pacingMs > 0L) 1 else HLS_MAX_PREFETCH_WINDOW
+                                val windowEnd = minOf(segments.size - 1, index + desiredWindow - 1)
+                                val launchMode = activeHeaderMode
+                                val launchLocked = headerModeLocked
+                                for (prefetchIdx in index..windowEnd) {
+                                    if (!inFlight.containsKey(prefetchIdx)) {
+                                        val segToFetch = segments[prefetchIdx]
+                                        inFlight[prefetchIdx] = async(Dispatchers.IO) {
+                                            try {
+                                                Result.success(
+                                                    fetchBytesWithRetry(
+                                                        entity = entity,
+                                                        url = segToFetch.url,
+                                                        initialHeaderMode = launchMode,
+                                                        label = "Segment #$prefetchIdx",
+                                                        headerModeLocked = launchLocked
+                                                    )
+                                                )
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                Result.failure(t)
+                                            }
+                                        }
+                                    }
+                                }
+
                                 try {
-                                    HlsPlaylistParser.decryptAes128Cbc(rawSegmentBytes, keyBytes, ivBytes)
-                                } catch (e: GeneralSecurityException) {
-                                    throw IOException("Failed to decrypt HLS segment #$index", e)
-                                }
-                            } else {
-                                rawSegmentBytes
-                            }
-
-                            val outputBytes = HlsPlaylistParser.unwrapPngContainerPayload(decryptedBytes)
-                                ?: if (!segment.isInitSegment) {
-                                    HlsPlaylistParser.stripDisguisedImageHeaderIfMpegTs(decryptedBytes)
-                                } else {
-                                    decryptedBytes
-                                }
-
-                            outputStream.write(outputBytes)
-                            downloadedBytes += outputBytes.size
-                            bytesSinceLastEmit += outputBytes.size
-
-                            consecutiveFailures = 0
-                            refreshedForCurrentIndex = false
-                            headerModeLocked = true
-                            completedUpToSegment = index + 1
-
-                            if (segmentHost == lastCleanSegmentHost) {
-                                cleanSegmentsOnHost++
-                            } else {
-                                lastCleanSegmentHost = segmentHost
-                                cleanSegmentsOnHost = 1
-                            }
-                            if (cleanSegmentsOnHost >= 10) {
-                                cleanSegmentsOnHost = 0
-                                decayHostPacing(segmentHost)
-                            }
-
-                            if (index > startIndex && (index + 1) % 5 == 0) {
-                                outputStream.flush()
-                                val syncedBytes = partFile.length()
-                                if (syncedBytes > 0L) {
-                                    downloadedBytes = syncedBytes
-                                }
-                                runCatching {
-                                    checkpointFile.writeText(
-                                        HlsPlaylistParser.formatHlsCheckpoint(
-                                            HlsPlaylistParser.HlsCheckpoint(
-                                                playlistBasePath = playlistBasePath,
-                                                totalSegments = totalSegments,
-                                                completedSegments = completedUpToSegment,
-                                                byteLength = syncedBytes
-                                            )
-                                        )
-                                    )
-                                }
-                            }
-
-                            val now = System.currentTimeMillis()
-                            val elapsed = now - lastEmitTime
-                            val currentSegmentIndex = index + 1
-                            val estimatedTotalBytes = if (currentSegmentIndex > 0) {
-                                (downloadedBytes * totalSegments) / currentSegmentIndex
-                            } else 0L
-
-                            if (elapsed >= PROGRESS_EMIT_INTERVAL_MS) {
-                                val speed = if (elapsed > 0) (bytesSinceLastEmit * 1000L) / elapsed else 0L
-                                onProgress(downloadedBytes, estimatedTotalBytes, speed)
-                                lastEmitTime = now
-                                bytesSinceLastEmit = 0L
-                            }
-
-                            index++
-                        } catch (err: HttpStatusException) {
-                            cleanSegmentsOnHost = 0
-                            if (err.code in setOf(401, 403, 410) && index > 0) {
-                                if (playlistRefreshCount < 3 && !refreshedForCurrentIndex) {
-                                    val refreshed = refreshHlsMediaPlaylist(
-                                        entity = entity,
-                                        headerMode = activeHeaderMode,
-                                        preferredBandwidth = preferredBandwidth,
-                                        preferredResolutionArea = preferredResolutionArea
-                                    )
-                                    if (refreshed != null && refreshed.parsedPlaylist.segments.size > index) {
-                                        segments = refreshed.parsedPlaylist.segments
-                                        totalSegments = segments.size
-                                        if (refreshed.parsedPlaylist.totalDurationSeconds > 0.0) {
-                                            totalExtInfSeconds = refreshed.parsedPlaylist.totalDurationSeconds
-                                        }
-                                        if (!headerModeLocked || refreshed.headerMode != HeaderMode.MINIMAL) {
-                                            activeHeaderMode = refreshed.headerMode
-                                        }
-                                        keyCache.clear()
-                                        playlistRefreshCount++
-                                        refreshedForCurrentIndex = true
-                                        Log.i(TAG, "id=${entity.id} Refreshed HLS playlist ($playlistRefreshCount/3) at segment #$index")
-                                        continue
+                                    val (rawSegmentBytes, segHeaderMode) = inFlight.remove(index)!!
+                                        .await()
+                                        .getOrThrow()
+                                    if (!headerModeLocked || segHeaderMode != HeaderMode.MINIMAL) {
+                                        activeHeaderMode = segHeaderMode
                                     }
-                                }
-                            }
 
-                            if (index > 0 && !segment.isInitSegment && err.code in setOf(403, 404, 410)) {
-                                val maxSkippable = if (totalSegments >= 20) minOf(5, maxOf(1, totalSegments / 50)) else 0
-                                if (totalSkippedAcrossAttempts < maxSkippable && consecutiveFailures < 1) {
-                                    totalSkippedAcrossAttempts++
-                                    consecutiveFailures++
-                                    completedUpToSegment = index + 1
-                                    Log.w(
-                                        TAG,
-                                        "id=${entity.id} Skipping unavailable segment #$index (HTTP ${err.code}); skipped=$totalSkippedAcrossAttempts/$maxSkippable"
-                                    )
+                                    val keySpec = segment.keySpec
+                                    val decryptedBytes = if (keySpec != null) {
+                                        val keyBytes = keyCache[keySpec.uri] ?: run {
+                                            val (fetchedKey, keyHeaderMode) = fetchBytesWithRetry(
+                                                entity = entity,
+                                                url = keySpec.uri,
+                                                initialHeaderMode = activeHeaderMode,
+                                                label = "HLS key",
+                                                headerModeLocked = headerModeLocked
+                                            )
+                                            if (!headerModeLocked || keyHeaderMode != HeaderMode.MINIMAL) {
+                                                activeHeaderMode = keyHeaderMode
+                                            }
+                                            if (fetchedKey.size != 16) {
+                                                throw IOException("Invalid AES-128 key length: ${fetchedKey.size}")
+                                            }
+                                            keyCache[keySpec.uri] = fetchedKey
+                                            fetchedKey
+                                        }
+                                        val ivBytes = HlsPlaylistParser.resolveIv(keySpec, segment.sequenceNumber)
+                                        try {
+                                            HlsPlaylistParser.decryptAes128Cbc(rawSegmentBytes, keyBytes, ivBytes)
+                                        } catch (e: GeneralSecurityException) {
+                                            throw IOException("Failed to decrypt HLS segment #$index", e)
+                                        }
+                                    } else {
+                                        rawSegmentBytes
+                                    }
+
+                                    val outputBytes = HlsPlaylistParser.unwrapPngContainerPayload(decryptedBytes)
+                                        ?: if (!segment.isInitSegment) {
+                                            HlsPlaylistParser.stripDisguisedImageHeaderIfMpegTs(decryptedBytes)
+                                        } else {
+                                            decryptedBytes
+                                        }
+
+                                    outputStream.write(outputBytes)
+                                    downloadedBytes += outputBytes.size
+                                    bytesSinceLastEmit += outputBytes.size
+
+                                    consecutiveFailures = 0
                                     refreshedForCurrentIndex = false
+                                    headerModeLocked = true
+                                    completedUpToSegment = index + 1
+
+                                    if (segmentHost == lastCleanSegmentHost) {
+                                        cleanSegmentsOnHost++
+                                    } else {
+                                        lastCleanSegmentHost = segmentHost
+                                        cleanSegmentsOnHost = 1
+                                    }
+                                    if (cleanSegmentsOnHost >= 10) {
+                                        cleanSegmentsOnHost = 0
+                                        decayHostPacing(segmentHost)
+                                    }
+
+                                    if (index > startIndex && (index + 1) % HLS_CHECKPOINT_INTERVAL == 0) {
+                                        outputStream.flush()
+                                        val syncedBytes = partFile.length()
+                                        if (syncedBytes > 0L) {
+                                            downloadedBytes = syncedBytes
+                                        }
+                                        runCatching {
+                                            checkpointFile.writeText(
+                                                HlsPlaylistParser.formatHlsCheckpoint(
+                                                    HlsPlaylistParser.HlsCheckpoint(
+                                                        playlistBasePath = playlistBasePath,
+                                                        totalSegments = totalSegments,
+                                                        completedSegments = completedUpToSegment,
+                                                        byteLength = syncedBytes
+                                                    )
+                                                )
+                                            )
+                                        }
+                                    }
+
+                                    val now = System.currentTimeMillis()
+                                    val elapsed = now - lastEmitTime
+                                    val currentSegmentIndex = index + 1
+                                    val estimatedTotalBytes = if (currentSegmentIndex > 0) {
+                                        (downloadedBytes * totalSegments) / currentSegmentIndex
+                                    } else 0L
+
+                                    if (elapsed >= PROGRESS_EMIT_INTERVAL_MS) {
+                                        val speed = if (elapsed > 0) (bytesSinceLastEmit * 1000L) / elapsed else 0L
+                                        onProgress(downloadedBytes, estimatedTotalBytes, speed)
+                                        lastEmitTime = now
+                                        bytesSinceLastEmit = 0L
+                                    }
+
                                     index++
-                                    continue
+                                } catch (err: HttpStatusException) {
+                                    cleanSegmentsOnHost = 0
+                                    if (err.code in setOf(401, 403, 410) && index > 0) {
+                                        if (playlistRefreshCount < 3 && !refreshedForCurrentIndex) {
+                                            cancelPrefetch()
+                                            val refreshed = refreshHlsMediaPlaylist(
+                                                entity = entity,
+                                                headerMode = activeHeaderMode,
+                                                preferredBandwidth = preferredBandwidth,
+                                                preferredResolutionArea = preferredResolutionArea
+                                            )
+                                            if (refreshed != null && refreshed.parsedPlaylist.segments.size > index) {
+                                                segments = refreshed.parsedPlaylist.segments
+                                                totalSegments = segments.size
+                                                if (refreshed.parsedPlaylist.totalDurationSeconds > 0.0) {
+                                                    totalExtInfSeconds = refreshed.parsedPlaylist.totalDurationSeconds
+                                                }
+                                                if (!headerModeLocked || refreshed.headerMode != HeaderMode.MINIMAL) {
+                                                    activeHeaderMode = refreshed.headerMode
+                                                }
+                                                keyCache.clear()
+                                                playlistRefreshCount++
+                                                refreshedForCurrentIndex = true
+                                                logInfo("id=${entity.id} Refreshed HLS playlist ($playlistRefreshCount/3) at segment #$index")
+                                                continue
+                                            }
+                                        }
+                                    }
+
+                                    if (index > 0 && !segment.isInitSegment && err.code in setOf(403, 404, 410)) {
+                                        val maxSkippable = if (totalSegments >= 20) minOf(5, maxOf(1, totalSegments / 50)) else 0
+                                        if (totalSkippedAcrossAttempts < maxSkippable && consecutiveFailures < 1) {
+                                            totalSkippedAcrossAttempts++
+                                            consecutiveFailures++
+                                            completedUpToSegment = index + 1
+                                            logWarn(
+                                                "id=${entity.id} Skipping unavailable segment #$index (HTTP ${err.code}); skipped=$totalSkippedAcrossAttempts/$maxSkippable"
+                                            )
+                                            refreshedForCurrentIndex = false
+                                            index++
+                                            continue
+                                        }
+                                    }
+
+                                    cancelPrefetch()
+                                    throw err
+                                } catch (err: Throwable) {
+                                    cancelPrefetch()
+                                    throw err
                                 }
                             }
-
-                            throw err
+                        } finally {
+                            cancelPrefetch()
                         }
                     }
                     outputStream.flush()
@@ -1558,7 +1620,7 @@ class DownloadEngine @Inject constructor(
         label: String,
         headerModeLocked: Boolean
     ): Pair<ByteArray, HeaderMode> {
-        if (!UrlUtils.isSafePublicHttpUrl(url)) {
+        if (!isUrlAllowed(url)) {
             throw NonRetryableException("Unsafe or unsupported URL")
         }
         val host = normalizedHost(url)
@@ -1582,7 +1644,7 @@ class DownloadEngine @Inject constructor(
                             headerMode = workingMode
                         )
                         okHttpClient.newCall(req).execute().use { resp ->
-                            if (!UrlUtils.isSafePublicHttpUrl(resp.request.url.toString())) {
+                            if (!isUrlAllowed(resp.request.url.toString())) {
                                 throw NonRetryableException("Unsafe or unsupported URL")
                             }
                             val code = resp.code
@@ -1599,7 +1661,7 @@ class DownloadEngine @Inject constructor(
                                 if (!headerModeLocked) {
                                     val nextMode = nextHeaderMode(workingMode, entity.referer)
                                     if (nextMode != null) {
-                                        Log.w(TAG, "id=${entity.id} $label HTTP $code with $workingMode, switching to $nextMode")
+                                        logWarn("id=${entity.id} $label HTTP $code with $workingMode, switching to $nextMode")
                                         workingMode = nextMode
                                         probeAgain = true
                                         return@use null
@@ -1620,7 +1682,7 @@ class DownloadEngine @Inject constructor(
                                         HeaderMode.REFERER_ONLY, HeaderMode.MINIMAL -> HeaderMode.FULL
                                     }
                                     if (altMode != workingMode) {
-                                        Log.w(TAG, "id=${entity.id} $label HTTP $code (locked), probing alternate $altMode once")
+                                        logWarn("id=${entity.id} $label HTTP $code (locked), probing alternate $altMode once")
                                         workingMode = altMode
                                         probeAgain = true
                                         return@use null
@@ -1666,7 +1728,7 @@ class DownloadEngine @Inject constructor(
                 throw e
             } catch (e: IOException) {
                 lastError = e
-                Log.w(TAG, "id=${entity.id} $label attempt $attempt/$MAX_SEGMENT_ATTEMPTS failed: ${e.message}")
+                logWarn("id=${entity.id} $label attempt $attempt/$MAX_SEGMENT_ATTEMPTS failed: ${e.message}")
                 if (attempt < MAX_SEGMENT_ATTEMPTS) {
                     val delayMs = BACKOFF_DELAYS.getOrElse(attempt - 1) { 10000L } + Random.nextLong(0L, 400L)
                     delay(maxOf(delayMs, attemptRetryAfterMs ?: 0L))
@@ -1681,7 +1743,7 @@ class DownloadEngine @Inject constructor(
         url: String,
         initialMode: HeaderMode
     ): Triple<String, String, HeaderMode> {
-        if (!UrlUtils.isSafePublicHttpUrl(url)) {
+        if (!isUrlAllowed(url)) {
             throw NonRetryableException("Unsafe or unsupported URL")
         }
         val host = normalizedHost(url)
@@ -1693,7 +1755,7 @@ class DownloadEngine @Inject constructor(
                 awaitHostCooldown(host)
                 val req = buildRequestForUrl(url = url, entity = entity, rangeBytes = null, headerMode = mode)
                 okHttpClient.newCall(req).execute().use { r ->
-                    if (!UrlUtils.isSafePublicHttpUrl(r.request.url.toString())) {
+                    if (!isUrlAllowed(r.request.url.toString())) {
                         throw NonRetryableException("Unsafe or unsupported URL")
                     }
                     if (r.code == 429 || r.code == 503) {
@@ -1703,7 +1765,7 @@ class DownloadEngine @Inject constructor(
                     if (r.code == 403 || r.code == 400) {
                         val nextMode = nextHeaderMode(mode, entity.referer)
                         if (nextMode != null) {
-                            Log.w(TAG, "id=${entity.id} HLS playlist HTTP ${r.code} with $mode, retrying with $nextMode")
+                            logWarn("id=${entity.id} HLS playlist HTTP ${r.code} with $mode, retrying with $nextMode")
                             mode = nextMode
                             return@use null
                         }

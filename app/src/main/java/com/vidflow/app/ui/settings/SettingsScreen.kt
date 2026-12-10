@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Copyright
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Layers
@@ -397,6 +398,13 @@ fun SettingsScreen(
                         onCheckedChange = { viewModel.setPopupBlocking(it) }
                     )
                     RowDivider()
+                    ToggleRow(
+                        icon = Icons.Default.Dns,
+                        title = "1.1.1.1 Secure DNS",
+                        checked = uiState.secureDnsEnabled,
+                        onCheckedChange = { viewModel.setSecureDns(it) }
+                    )
+                    RowDivider()
                     NavigationRow(
                         icon = Icons.Default.Refresh,
                         title = "Update Filter Lists",
@@ -416,7 +424,7 @@ fun SettingsScreen(
                         )
                     }
                 }
-                SectionFooter("Filters use EasyList and EasyPrivacy. Shields can be turned off per site from the browser.")
+                SectionFooter("Filters use EasyList and EasyPrivacy. 1.1.1.1 Secure DNS encrypts browser and download lookups via Cloudflare DoH.")
                 SectionSpacer()
             }
 

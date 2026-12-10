@@ -1,5 +1,6 @@
 package com.vidflow.app.di
 
+import com.vidflow.app.data.network.SecureDnsManager
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -16,8 +17,11 @@ object NetworkModule {
 
     @Provides
     @Singleton
-    fun provideOkHttpClient(): OkHttpClient {
+    fun provideOkHttpClient(
+        secureDnsManager: SecureDnsManager
+    ): OkHttpClient {
         return OkHttpClient.Builder()
+            .dns(secureDnsManager.dynamicDns)
             .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .dispatcher(
                 Dispatcher().apply {

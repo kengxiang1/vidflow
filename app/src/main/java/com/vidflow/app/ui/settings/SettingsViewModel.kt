@@ -5,6 +5,7 @@ import android.webkit.CookieManager
 import android.webkit.WebStorage
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vidflow.app.data.network.SecureDnsManager
 import com.vidflow.app.data.preferences.AccentColorPreference
 import com.vidflow.app.data.preferences.BrowsingDataCleaner
 import com.vidflow.app.data.preferences.DecoderPreference
@@ -38,6 +39,7 @@ class SettingsViewModel @Inject constructor(
     private val preferencesRepository: UserPreferencesRepository,
     val adBlockEngine: AdBlockEngine,
     private val shieldStateHolder: ShieldStateHolder,
+    private val secureDnsManager: SecureDnsManager,
     private val downloadRepository: DownloadRepository,
     private val browsingDataCleaner: BrowsingDataCleaner,
     @ApplicationContext private val context: Context
@@ -154,6 +156,13 @@ class SettingsViewModel @Inject constructor(
         shieldStateHolder.updatePopupBlocking(enabled)
         viewModelScope.launch {
             preferencesRepository.setPopupBlockingEnabled(enabled)
+        }
+    }
+
+    fun setSecureDns(enabled: Boolean) {
+        secureDnsManager.applyEnabledState(enabled)
+        viewModelScope.launch {
+            preferencesRepository.setSecureDnsEnabled(enabled)
         }
     }
 

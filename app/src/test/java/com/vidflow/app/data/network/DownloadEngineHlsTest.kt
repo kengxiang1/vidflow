@@ -1,5 +1,10 @@
 package com.vidflow.app.data.network
 
+import android.content.Context
+import android.content.ContextWrapper
+import com.vidflow.app.data.local.DownloadEntity
+import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,13 +13,23 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.io.File
 import java.io.IOException
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.nio.file.Files
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.CRC32
 import java.util.zip.Deflater
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import kotlin.time.Duration.Companion.seconds
 
 class DownloadEngineHlsTest {
 
@@ -582,6 +597,209 @@ class DownloadEngineHlsTest {
             out.toByteArray()
         } finally {
             deflater.end()
+        }
+    }
+
+    private fun startMiniHttpServer(
+        handler: (path: String) -> Triple<Int, String, ByteArray>
+    ): Pair<Int, Closeable> {
+        val serverSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+        val pool = Executors.newFixedThreadPool(8)
+        Thread {
+            while (!serverSocket.isClosed) {
+                val client = try {
+                    serverSocket.accept()
+                } catch (_: IOException) {
+                    break
+                }
+                pool.execute {
+                    client.use { sock ->
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.US_ASCII))
+                        val requestLine = reader.readLine() ?: return@use
+                        val path = requestLine.split(' ').getOrNull(1) ?: "/"
+                        while (true) {
+                            val headerLine = reader.readLine() ?: break
+                            if (headerLine.isEmpty()) break
+                        }
+                        val (code, contentType, body) = handler(path)
+                        val reason = when (code) {
+                            200 -> "OK"
+                            403 -> "Forbidden"
+                            else -> "Error"
+                        }
+                        val out = sock.getOutputStream()
+                        val header = "HTTP/1.1 $code $reason\r\n" +
+                            "Content-Type: $contentType\r\n" +
+                            "Content-Length: ${body.size}\r\n" +
+                            "Connection: close\r\n\r\n"
+                        out.write(header.toByteArray(Charsets.US_ASCII))
+                        if (body.isNotEmpty()) {
+                            out.write(body)
+                        }
+                        out.flush()
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        return serverSocket.localPort to Closeable {
+            runCatching { serverSocket.close() }
+            runCatching { pool.shutdownNow() }
+        }
+    }
+
+    @Test
+    fun `parallel HLS sliding-window prefetch downloads AES-128 segments in exact order with peak concurrency ge 2`() = runTest {
+        val tempRoot = Files.createTempDirectory("hls_parallel_test").toFile()
+        val fakeCtx = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = tempRoot
+            override fun getCacheDir(): File = tempRoot
+        }
+
+        val segmentCount = 8
+        val keyBytes = "0123456789abcdef".toByteArray(Charsets.US_ASCII)
+        val plainSegments = List(segmentCount) { idx ->
+            "SEGMENT_${idx}_".padEnd(64, ('A' + idx)).toByteArray(Charsets.UTF_8)
+        }
+        val expectedJoined = ByteArrayOutputStream().apply {
+            plainSegments.forEach { write(it) }
+        }.toByteArray()
+
+        val inFlightCounter = AtomicInteger(0)
+        val peakConcurrency = AtomicInteger(0)
+
+        val (port, serverCloseable) = startMiniHttpServer { path ->
+            when {
+                path == "/index.m3u8" -> {
+                    val playlist = buildString {
+                        appendLine("#EXTM3U")
+                        appendLine("#EXT-X-VERSION:3")
+                        appendLine("#EXT-X-MEDIA-SEQUENCE:0")
+                        appendLine("#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"")
+                        for (i in 0 until segmentCount) {
+                            appendLine("#EXTINF:2.0,")
+                            appendLine("seg_$i.ts")
+                        }
+                        appendLine("#EXT-X-ENDLIST")
+                    }.toByteArray(Charsets.UTF_8)
+                    Triple(200, "application/vnd.apple.mpegurl", playlist)
+                }
+                path == "/key.bin" -> Triple(200, "application/octet-stream", keyBytes)
+                path.startsWith("/seg_") && path.endsWith(".ts") -> {
+                    val idx = path.removePrefix("/seg_").removeSuffix(".ts").toInt()
+                    val active = inFlightCounter.incrementAndGet()
+                    peakConcurrency.updateAndGet { prev -> maxOf(prev, active) }
+                    try {
+                        Thread.sleep(60L)
+                        val iv = HlsPlaylistParser.resolveIv(HlsKeySpec(uri = "key.bin"), idx.toLong())
+                        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+                        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
+                        val encrypted = cipher.doFinal(plainSegments[idx])
+                        Triple(200, "video/mp2t", encrypted)
+                    } finally {
+                        inFlightCounter.decrementAndGet()
+                    }
+                }
+                else -> Triple(404, "text/plain", ByteArray(0))
+            }
+        }
+
+        try {
+            val outFile = File(tempRoot, "parallel_out.mp4")
+            val engine = DownloadEngine(fakeCtx, OkHttpClient()) { true }
+            val entity = DownloadEntity(
+                id = 77L,
+                url = "http://127.0.0.1:$port/index.m3u8",
+                fileName = "parallel_out.mp4",
+                filePath = outFile.absolutePath,
+                mimeType = "application/x-mpegurl"
+            )
+
+            val result = engine.executeDownload(entity) { _, _, _ -> }
+            assertTrue("Expected success, got ${result.exceptionOrNull()}", result.isSuccess)
+            assertTrue(outFile.exists())
+            assertArrayEquals(expectedJoined, outFile.readBytes())
+            assertTrue(
+                "Expected parallel HLS prefetch peak concurrency >= 2, was ${peakConcurrency.get()}",
+                peakConcurrency.get() >= 2
+            )
+        } finally {
+            serverCloseable.close()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `mid-stream 403 triggers playlist refresh and reassembles segments in exact byte order`() = runTest(timeout = 90.seconds) {
+        val tempRoot = Files.createTempDirectory("hls_refresh_test").toFile()
+        val fakeCtx = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = tempRoot
+            override fun getCacheDir(): File = tempRoot
+        }
+
+        val segmentCount = 6
+        val plainSegments = List(segmentCount) { idx ->
+            "REFRESH_SEG_${idx}_".padEnd(48, ('0' + idx)).toByteArray(Charsets.UTF_8)
+        }
+        val expectedJoined = ByteArrayOutputStream().apply {
+            plainSegments.forEach { write(it) }
+        }.toByteArray()
+
+        val playlistFetches = AtomicInteger(0)
+        val (port, serverCloseable) = startMiniHttpServer { path ->
+            when {
+                path == "/index.m3u8" -> {
+                    val gen = playlistFetches.incrementAndGet()
+                    val prefix = if (gen == 1) "v1" else "v2"
+                    val playlist = buildString {
+                        appendLine("#EXTM3U")
+                        appendLine("#EXT-X-VERSION:3")
+                        for (i in 0 until segmentCount) {
+                            appendLine("#EXTINF:2.0,")
+                            appendLine("${prefix}_seg_$i.ts")
+                        }
+                        appendLine("#EXT-X-ENDLIST")
+                    }.toByteArray(Charsets.UTF_8)
+                    Triple(200, "application/vnd.apple.mpegurl", playlist)
+                }
+                path.startsWith("/v1_seg_") && path.endsWith(".ts") -> {
+                    val idx = path.removePrefix("/v1_seg_").removeSuffix(".ts").toInt()
+                    if (idx >= 2) {
+                        Triple(403, "text/plain", ByteArray(0))
+                    } else {
+                        Triple(200, "video/mp2t", plainSegments[idx])
+                    }
+                }
+                path.startsWith("/v2_seg_") && path.endsWith(".ts") -> {
+                    val idx = path.removePrefix("/v2_seg_").removeSuffix(".ts").toInt()
+                    Triple(200, "video/mp2t", plainSegments[idx])
+                }
+                else -> Triple(404, "text/plain", ByteArray(0))
+            }
+        }
+
+        try {
+            val outFile = File(tempRoot, "refresh_out.mp4")
+            val engine = DownloadEngine(fakeCtx, OkHttpClient()) { true }
+            val entity = DownloadEntity(
+                id = 88L,
+                url = "http://127.0.0.1:$port/index.m3u8",
+                fileName = "refresh_out.mp4",
+                filePath = outFile.absolutePath,
+                mimeType = "application/x-mpegurl"
+            )
+
+            val result = engine.executeDownload(entity) { _, _, _ -> }
+            assertTrue("Expected success, got ${result.exceptionOrNull()}", result.isSuccess)
+            assertTrue("Expected playlist refresh (>=2 fetches)", playlistFetches.get() >= 2)
+            assertArrayEquals(expectedJoined, outFile.readBytes())
+        } finally {
+            serverCloseable.close()
+            tempRoot.deleteRecursively()
         }
     }
 }
